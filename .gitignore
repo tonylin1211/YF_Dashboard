@@ -1,0 +1,37 @@
+# Python & 虛擬環境
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# 機密與本機帳號設定（嚴禁上傳 Git！）
+.env
+.env.*
+*.env
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+config/*.local.yaml
+config/*.local.yml
+
+# 執行期日誌、資料庫、鎖檔與備份
+LOGS/
+data/
+backups/
+*.log
+*.jsonl
+*.jsonl.gz
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# 前端依賴與建置產物
+frontend/node_modules/
+frontend/dist/

@@ -1,0 +1,72 @@
+# 永豐期權帳務與自動平倉系統 - 正式行情唯讀觀察模式 (OBSERVE)
+# 本模式連線永豐正式帳務與行情，嚴格禁止任何送單與啟用自動平倉授權。
+# 請勿於此檔案填入任何 API KEY / SECRET / 憑證密碼，一律透過環境變數 (.env) 提供。
+schema_version: "1.0"
+environment: OBSERVE
+account_alias: MAIN_FUT
+allow_live: false
+
+accounts:
+  - alias: MAIN_FUT
+    broker_id: "F002000"
+    account_id: "REPLACE_WITH_YOUR_FUT_ACCOUNT_ID"
+    allowed_products:
+      - TMF
+      - MXF
+      - TXF
+      - TXO
+
+poll:
+  position_poll_ms: 5000
+  margin_poll_ms: 15000
+  query_timeout_ms: 5000
+  position_stale_ms: 15000
+  margin_stale_ms: 45000
+  read_retry_delays_s: [2, 5, 10]
+
+retention:
+  system_log_days: 30
+  audit_days: 365
+  backup_days: 30
+
+execution:
+  price_type: LMT
+  order_type: IOC
+  octype: Cover
+  auto_resubmit: false
+  max_order_qty: 5
+  max_session_orders: 10
+  max_slippage_ticks: 2
+  max_spread_ticks: 5
+  max_quote_age_ms: 3000
+  signal_ttl_ms: 2000
+  order_ack_timeout_ms: 5000
+  reconcile_timeout_ms: 30000
+  expiry_cutoff_buffer_s: 300
+
+groups: []
+rules: []
+
+alerts:
+  min_available_margin_twd: "150000"
+  min_risk_indicator_pct: "120"
+  account_loss_twd: "30000"
+  notification_channels:
+    - LOCAL
+
+logging:
+  dir: "./LOGS"
+  level: INFO
+  rotate_daily: true
+  compress: true
+
+storage:
+  data_dir: "./data"
+  backup_dir: "./backups"
+  min_free_mib: 512
+
+api:
+  host: "127.0.0.1"
+  port: 8080
+  session_ttl_minutes: 60
+  require_https_cookie: false

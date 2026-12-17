@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shioaji-guard"
+version = "1.0.0"
+description = "永豐期權帳務與自動平倉系統 (SA/SD v1.0)"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "pydantic>=2.8.0",
+    "pyyaml>=6.0.1",
+    "sqlalchemy>=2.0.32",
+    "alembic>=1.13.2",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-dotenv>=1.0.1",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+shioaji = [
+    "shioaji>=1.7.6",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+shioaji-guard = "shioaji_guard.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shioaji_guard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]

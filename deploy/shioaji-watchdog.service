@@ -1,0 +1,16 @@
+[Unit]
+Description=Shioaji Guard Independent Heartbeat Watchdog
+After=shioaji-guard.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tonymint223/Gemini/Monitor_Dashboard
+EnvironmentFile=/etc/shioaji-guard/guard.env
+ExecStart=/home/tonymint223/Gemini/Monitor_Dashboard/.venv/bin/shioaji-guard watchdog --config /home/tonymint223/Gemini/Monitor_Dashboard/config/observe.yaml --interval 5 --stale 15
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

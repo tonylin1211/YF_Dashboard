@@ -1,0 +1,104 @@
+# 永豐期權帳務與自動平倉系統 - 離線回放與展示設定 (REPLAY)
+# 本設定完全離線運作，不須券商金鑰與憑證，可直接體驗 P01–P04 儀表板與自動平倉全流程。
+schema_version: "1.0"
+environment: REPLAY
+account_alias: DEMO
+allow_live: false
+
+accounts:
+  - alias: DEMO
+    broker_id: F002000
+    account_id: "9999888"
+    allowed_products:
+      - TMF
+      - MXF
+      - TXF
+      - TXO
+
+poll:
+  position_poll_ms: 5000
+  margin_poll_ms: 15000
+  query_timeout_ms: 5000
+  position_stale_ms: 15000
+  margin_stale_ms: 45000
+  read_retry_delays_s: [2, 5, 10]
+
+retention:
+  system_log_days: 30
+  audit_days: 365
+  backup_days: 30
+
+execution:
+  price_type: LMT
+  order_type: IOC
+  octype: Cover
+  auto_resubmit: false
+  max_order_qty: 10
+  max_session_orders: 20
+  max_slippage_ticks: 3
+  max_spread_ticks: 5
+  max_quote_age_ms: 3000
+  signal_ttl_ms: 2000
+  order_ack_timeout_ms: 5000
+  reconcile_timeout_ms: 30000
+  expiry_cutoff_buffer_s: 300
+
+groups:
+  - id: demo_hedge_call
+    purpose: "示範保護群組：TXO 賣權賣方僅告警、不單腿自動平倉"
+    members:
+      - contract_key: "TXO-20261218-23500-C"
+        side: SHORT
+
+rules:
+  - id: demo_tmf_long_sl_tp
+    contract_key: "TMF-20261216"
+    side: LONG
+    classification: INDEPENDENT
+    session: DAY
+    metric: POINTS
+    stop_loss: "40"
+    take_profit: "80"
+    quantity_mode: ALL
+    quantity: null
+    confirm_events: 2
+    confirm_window_ms: 5000
+    enabled: false
+
+  - id: demo_txo_put_short_sl
+    contract_key: "TXO-20261216-23000-P"
+    side: SHORT
+    classification: INDEPENDENT
+    session: DAY
+    metric: PERCENT
+    stop_loss: "35"
+    take_profit: "50"
+    quantity_mode: FIXED
+    quantity: 1
+    confirm_events: 2
+    confirm_window_ms: 5000
+    enabled: false
+
+alerts:
+  min_available_margin_twd: "100000"
+  min_risk_indicator_pct: "120"
+  account_loss_twd: "50000"
+  notification_channels:
+    - LOCAL
+
+logging:
+  dir: "./LOGS"
+  level: INFO
+  rotate_daily: true
+  compress: true
+
+storage:
+  data_dir: "./data"
+  backup_dir: "./backups"
+  min_free_mib: 256
+
+api:
+  host: "127.0.0.1"
+  port: 8080
+  session_ttl_minutes: 120
+  require_https_cookie: false

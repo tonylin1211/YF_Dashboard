@@ -1,0 +1,38 @@
+# P03 規則草稿匯入範本（僅含保護群組與規則，匯入後一律為草稿 enabled=false，須經預覽確認始可啟用）
+schema_version: "1.0"
+
+groups:
+  - id: spread_23000_23500
+    purpose: "示範多空價差組合（僅告警，禁止自動單腿平倉）"
+    members:
+      - contract_key: "TXO-20261218-23500-C"
+        side: SHORT
+
+rules:
+  - id: tmf_day_sl_points
+    contract_key: "TMF-20261216"
+    side: LONG
+    classification: INDEPENDENT
+    session: DAY
+    metric: POINTS
+    stop_loss: "35"
+    take_profit: "70"
+    quantity_mode: ALL
+    quantity: null
+    confirm_events: 2
+    confirm_window_ms: 5000
+    enabled: false
+
+  - id: txo_put_short_twd_limit
+    contract_key: "TXO-20261216-23000-P"
+    side: SHORT
+    classification: INDEPENDENT
+    session: DAY
+    metric: TWD
+    stop_loss: "3000"
+    take_profit: "5000"
+    quantity_mode: FIXED
+    quantity: 1
+    confirm_events: 2
+    confirm_window_ms: 5000
+    enabled: false
