@@ -484,10 +484,31 @@ class SpreadRuleConfigItem(_StrictBase):
         return self
 
 
-class GuardConfig(_StrictBase):
-    """永豐期權帳務與自動平倉系統完整設定契約 v1。"""
+class InstanceConfig(_StrictBase):
+    """v3.0 單一實例識別、介面主題與檔案／埠號隔離契約（FR16 / SD v3.0 第 4 節）。"""
 
-    schema_version: Literal["1.0"]
+    instance_id: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
+    display_name: str = Field(min_length=1)
+    ui_theme_color: str = Field(default="#B91C1C", pattern=r"^#[0-9A-Fa-f]{6}$")
+    bind_host: str | None = None
+    bind_port: int | None = Field(default=None, gt=0, le=65535)
+    db_path: str | None = None
+    lock_file: str | None = None
+
+
+class BrokerSection(_StrictBase):
+    """v3.0 券商 Adapter 動態選擇契約（機密與密碼嚴禁寫入 YAML，僅由對應 .env 注入）。"""
+
+    type: Literal["sinopac", "kgi", "replay"]
+    account_alias: str | None = None
+    env_file: str | None = None
+    lib_cg_crypt_path: str | None = None
+
+
+class GuardConfig(_StrictBase):
+    """多券商期權帳務與自動平倉系統完整設定契約（向下相容 v1.0 / v2.0 / v3.0）。"""
+
+    schema_version: Literal["1.0", "3.0"]
     environment: EnvironmentMode
     account_alias: str = Field(min_length=1)
     allow_live: bool
@@ -506,6 +527,9 @@ class GuardConfig(_StrictBase):
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     spread_groups: list[SpreadGroupConfigItem] = Field(default_factory=list)
     spread_rules: list[SpreadRuleConfigItem] = Field(default_factory=list)
+    # v3.0 多實例與多券商擴充區塊（維持選用預設值，100% 向下相容 v1.0/v2.0 設定檔）
+    instance: InstanceConfig | None = None
+    broker: BrokerSection | None = None
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -550,7 +574,54 @@ class GuardConfig(_StrictBase):
                 raise ValueError(
                     f"部位 {r.contract_key}/{r.side.value} 已屬保護群組，禁止同時設定為 INDEPENDENT 自動平倉規則"
                 )
+
+        # 6. v3.0 broker 區塊一致性檢查：禁止單實例跨券商或別名不一致
+        if self.broker is not None:
+            if self.broker.account_alias is not None and self.broker.account_alias != self.account_alias:
+                raise ValueError(
+                    f"broker.account_alias={self.broker.account_alias!r} 必須與頂層 account_alias={self.account_alias!r} 一致"
+                )
+            if self.environment == EnvironmentMode.REPLAY and self.broker.type != "replay":
+                raise ValueError("environment=REPLAY 時 broker.type 必須為 'replay'（或省略）")
+            if self.environment != EnvironmentMode.REPLAY and self.broker.type == "replay":
+                raise ValueError("broker.type='replay' 僅允許於 environment=REPLAY 使用")
         return self
+
+    def resolved_broker_type(self) -> str:
+        """回傳有效券商類型：'sinopac' | 'kgi' | 'replay'。"""
+        if self.broker is not None:
+            return self.broker.type
+        return "replay" if self.environment == EnvironmentMode.REPLAY else "sinopac"
+
+    def resolved_instance(self) -> InstanceConfig:
+        """回傳有效實例識別資訊（v1/v2 舊設定自動推導預設識別色與代號）。"""
+        if self.instance is not None:
+            return self.instance
+        btype = self.resolved_broker_type()
+        safe_alias = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.account_alias.lower())
+        default_color = "#B91C1C" if btype == "sinopac" else ("#1D4ED8" if btype == "kgi" else "#334155")
+        default_name = {
+            "sinopac": f"永豐 {self.account_alias}",
+            "kgi": f"凱基 {self.account_alias}",
+            "replay": f"回放展示 {self.account_alias}",
+        }.get(btype, self.account_alias)
+        return InstanceConfig(
+            instance_id=f"{btype}_{safe_alias}",
+            display_name=default_name,
+            ui_theme_color=default_color,
+            bind_host=self.api.host,
+            bind_port=self.api.port,
+        )
+
+    def effective_host(self) -> str:
+        if self.instance and self.instance.bind_host:
+            return self.instance.bind_host
+        return self.api.host
+
+    def effective_port(self) -> int:
+        if self.instance and self.instance.bind_port:
+            return self.instance.bind_port
+        return self.api.port
 
     def selected_account(self) -> AccountBinding:
         for a in self.accounts:
@@ -559,13 +630,27 @@ class GuardConfig(_StrictBase):
         raise ConfigValidationError(f"找不到指定帳戶別名：{self.account_alias}")
 
     def db_path(self) -> Path:
-        """SD 第 3 節：所有表按環境、帳戶隔離，LIVE 與 SIM 使用不同資料庫檔案。"""
+        """SD 第 3 節 & v3.0 FR16：每個實例、環境與帳戶使用完全獨立之 SQLite WAL 檔案。"""
+        if self.instance and self.instance.db_path:
+            return Path(self.instance.db_path)
         safe_alias = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.account_alias.lower())
         return Path(self.storage.data_dir) / f"{self.environment.value.lower()}_{safe_alias}.db"
 
     def lock_path(self) -> Path:
+        if self.instance and self.instance.lock_file:
+            return Path(self.instance.lock_file)
         safe_alias = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.account_alias.lower())
         return Path(self.storage.data_dir) / f"{self.environment.value.lower()}_{safe_alias}.lock"
+
+    def db_lock_path(self) -> Path:
+        """資料庫路徑專屬互斥鎖（FR16 / T34：防止兩實例誤設同一個 SQLite DB）。"""
+        dbp = self.db_path().resolve()
+        return dbp.with_name(f".{dbp.name}.db.lock")
+
+    def port_lock_path(self) -> Path:
+        """本機綁定埠號互斥鎖（FR16 / T34：防止兩實例誤設同一個 Port）。"""
+        host_slug = "".join(c if c.isalnum() else "_" for c in self.effective_host())
+        return Path(self.storage.data_dir) / f".port_{host_slug}_{self.effective_port()}.lock"
 
     def config_version_hash(self) -> str:
         canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))

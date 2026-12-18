@@ -53,3 +53,50 @@ class SingleInstanceLock:
 
     def __exit__(self, *_args: object) -> None:
         self.release()
+
+
+class MultiInstanceGuardLock:
+    """
+    v3.0 FR16 / T34 多實例三層互斥鎖：
+    同時鎖定「實例鎖檔」、「SQLite DB 路徑鎖」與「本機綁定 Port 鎖」；
+    任一項碰撞（例如兩實例誤設相同 DB 或相同 Port）立即釋放已取得鎖並拋出 InstanceLockError！
+    """
+
+    def __init__(
+        self,
+        *,
+        instance_lock_path: str | Path,
+        db_lock_path: str | Path,
+        port_lock_path: str | Path | None = None,
+    ) -> None:
+        raw_paths = [Path(instance_lock_path).resolve(), Path(db_lock_path).resolve()]
+        if port_lock_path is not None:
+            raw_paths.append(Path(port_lock_path).resolve())
+        # 去重並固定字典序取得鎖，防止多程序同時啟動時發生鎖序死結
+        unique_sorted = sorted(set(raw_paths), key=lambda p: str(p))
+        self._locks = [SingleInstanceLock(p) for p in unique_sorted]
+        self._acquired: list[SingleInstanceLock] = []
+
+    def acquire(self) -> None:
+        try:
+            for lk in self._locks:
+                lk.acquire()
+                self._acquired.append(lk)
+        except Exception:
+            self.release()
+            raise
+
+    def release(self) -> None:
+        for lk in reversed(self._acquired):
+            try:
+                lk.release()
+            except Exception:
+                pass
+        self._acquired.clear()
+
+    def __enter__(self) -> MultiInstanceGuardLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.release()

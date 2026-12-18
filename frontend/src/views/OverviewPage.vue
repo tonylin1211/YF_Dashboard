@@ -164,6 +164,14 @@ function numClass(v: string | null | undefined) {
 
       <div class="card">
         <div class="card-title">啟用本次交易時段授權 (二次驗證)</div>
+        <div v-if="overview.instance" class="banner banner-info" style="margin-bottom:10px;font-size:13px">
+          <strong>目前操作券商與帳戶：</strong>
+          [{{ overview.instance.broker_label }}] {{ overview.instance.display_name }} ／
+          <strong class="mono">{{ overview.account.alias }} ({{ overview.account.masked_account_id }})</strong>
+          <div v-if="overview.capabilities?.sim_hours_note" style="font-size:12px;margin-top:4px;color:var(--muted)">
+            能力提示：{{ overview.capabilities.sim_hours_note }}
+          </div>
+        </div>
         <div v-if="overview.environment === 'OBSERVE'" class="banner banner-warn">
           目前為 OBSERVE 唯讀觀察模式，系統禁止啟用任何自動平倉授權。
         </div>

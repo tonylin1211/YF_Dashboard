@@ -1,6 +1,7 @@
 import type {
   AlertRow,
   AuditRow,
+  HealthPayload,
   OrdersPayload,
   OverviewPayload,
   PositionsPayload,
@@ -71,6 +72,9 @@ export const api = {
   },
   logout(): Promise<{ logged_out: boolean }> {
     return request('/api/v1/session', { method: 'DELETE' });
+  },
+  getHealth(): Promise<HealthPayload> {
+    return request('/api/v1/health');
   },
   getOverview(): Promise<OverviewPayload> {
     return request('/api/v1/overview');

@@ -5,10 +5,45 @@ export interface SessionUser {
   expires_at: string;
 }
 
+export interface InstanceMeta {
+  instance_id: string;
+  display_name: string;
+  ui_theme_color: string;
+  broker_type: 'sinopac' | 'kgi' | 'replay' | string;
+  broker_label: string;
+  bind_host?: string;
+  bind_port?: number;
+  account_alias?: string;
+  masked_account_id?: string;
+}
+
+export interface BrokerCapabilitiesMeta {
+  broker_type: string;
+  broker_label: string;
+  supports_sim_combo_order: boolean;
+  supports_native_spread_key: boolean;
+  sim_trading_hours_only: boolean;
+  sim_hours_note: string;
+  min_order_interval_ms: number;
+  max_quote_subscriptions: number;
+  ca_signing_ok: boolean;
+  ca_signing_detail: string;
+}
+
+export interface HealthPayload {
+  status: string;
+  environment: 'REPLAY' | 'SIM' | 'OBSERVE' | 'LIVE';
+  instance?: InstanceMeta;
+  halted: boolean;
+  heartbeat_at: string | null;
+}
+
 export interface OverviewPayload {
   server_time_utc: string;
   environment: 'REPLAY' | 'SIM' | 'OBSERVE' | 'LIVE';
   allow_live: boolean;
+  instance?: InstanceMeta;
+  capabilities?: BrokerCapabilitiesMeta;
   account: {
     alias: string;
     masked_account_id: string;

@@ -136,6 +136,8 @@ class PositionItem:
     is_unrecognized_combo: bool = False       # 無法辨識組合（僅列示，禁止混加或送單）
     classification: Classification = Classification.UNCLASSIFIED
     group_id: str | None = None
+    native_spread_key: str | None = None      # v3.0 FR18：券商原生複式組合鍵（如凱基 spKey）
+    native_spread_leg2: str | None = None     # v3.0 FR18：券商原生第二腳資訊摘要
 
 
 @dataclass(frozen=True, slots=True)

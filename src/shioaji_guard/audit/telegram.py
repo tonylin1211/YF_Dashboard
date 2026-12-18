@@ -67,21 +67,30 @@ class TelegramNotifier:
         trace_id: str,
         contract_key: str | None = None,
         taipei_time: str = "",
+        broker_label: str = "SINOPAC",
+        instance_name: str = "",
     ) -> str:
-        """組裝安全脫敏之 HTML 訊息（所有欄位皆經 redact_text + html.escape 保護）。"""
+        """組裝安全脫敏之 HTML 訊息（v3.0 FR16 強制標示券商與實例代號，防多實例混淆）。"""
         icon = "🚨" if severity in ("CRITICAL", "HIGH") else "⚠️" if severity == "WARNING" else "ℹ️"
         e_sev = html.escape(severity)
         e_env = html.escape(environment)
+        e_broker = html.escape(broker_label.upper())
         e_acct = html.escape(f"{account_alias} ({account_mask})")
         e_code = html.escape(code)
         e_msg = html.escape(redact_text(message, [self.bot_token] if self.bot_token else None))
         e_tid = html.escape(trace_id)
 
         lines = [
-            f"{icon} <b>[Shioaji-Guard {e_sev}][{e_env}]</b>",
-            f"<b>帳戶：</b>{e_acct}",
-            f"<b>事件代碼：</b><code>{e_code}</code>",
+            f"{icon} <b>[Guard {e_sev}][{e_broker}][{e_env}]</b>",
         ]
+        if instance_name:
+            lines.append(f"<b>實例：</b>{html.escape(instance_name)}")
+        lines.extend(
+            [
+                f"<b>帳戶：</b>{e_acct}",
+                f"<b>事件代碼：</b><code>{e_code}</code>",
+            ]
+        )
         if contract_key:
             lines.append(f"<b>契約／組合：</b><code>{html.escape(contract_key)}</code>")
         lines.append(f"<b>說明：</b>{e_msg}")
@@ -89,7 +98,8 @@ class TelegramNotifier:
         if taipei_time:
             lines.append(f"<b>時間：</b>{html.escape(taipei_time)}")
         if severity == "CRITICAL":
-            lines.append("<b>請立即開啟永豐大戶投／好神通核對部位與委託！</b>")
+            app_hint = "凱基隨身營業員／大三元" if broker_label.upper() == "KGI" else "永豐大戶投／好神通"
+            lines.append(f"<b>請立即開啟{app_hint}核對部位與委託！</b>")
         return "\n".join(lines)
 
     def send_html(self, html_text: str) -> None:

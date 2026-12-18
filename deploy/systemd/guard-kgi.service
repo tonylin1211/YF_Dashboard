@@ -1,0 +1,17 @@
+[Unit]
+Description=Option Guard - KGI Futures Instance (Port 8002)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tonymint223/Gemini/Monitor_Dashboard
+Environment=LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/local/lib
+EnvironmentFile=/home/tonymint223/Gemini/Monitor_Dashboard/.env.kgi
+ExecStart=/home/tonymint223/Gemini/Monitor_Dashboard/.venv-kgi/bin/guard-server run --config config/kgi.observe.local.yaml --env-file .env.kgi
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

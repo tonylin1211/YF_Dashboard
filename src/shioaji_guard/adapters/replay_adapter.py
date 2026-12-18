@@ -18,7 +18,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Callable
 
-from shioaji_guard.adapters.protocol import AccountNotFoundError
+from shioaji_guard.adapters.protocol import AccountNotFoundError, BrokerCapabilities
 from shioaji_guard.domain.clock import Clock, SystemClock, TZ_TAIPEI, TZ_UTC, taipei_date
 from shioaji_guard.domain.enums import DataStatus, OptionRight, Side
 from shioaji_guard.domain.models import (
@@ -79,6 +79,22 @@ class ReplayBrokerAdapter:
 
         if seed_demo_data:
             self._seed_default_demo_universe()
+
+    @property
+    def capabilities(self) -> BrokerCapabilities:
+        return BrokerCapabilities(
+            broker_type="replay",
+            broker_label="REPLAY",
+            supports_sim_combo_order=True,
+            supports_native_spread_key=True,
+            sim_trading_hours_only=False,
+            sim_hours_note="離線回放模式（全時段可用，零真實網路與委託）",
+            min_order_interval_ms=0,
+            max_quote_subscriptions=160,
+        )
+
+    def verify_ca_signing(self) -> tuple[bool, str]:
+        return True, "REPLAY_OFFLINE_SIGNED"
 
     def _seed_default_demo_universe(self) -> None:
         ref = taipei_date(self._clock.now_utc())

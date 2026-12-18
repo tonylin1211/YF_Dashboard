@@ -1,0 +1,94 @@
+# v3.0 雙獨立實例範本 - 實例 1：永豐期貨 (SINOPAC · Port 8001 · 深紅主題)
+# 複製為 config/sinopac.observe.local.yaml 並填入白名單期貨帳號；嚴禁於 YAML 寫入任何金鑰或密碼！
+schema_version: "3.0"
+environment: OBSERVE
+account_alias: SINOPAC_FUT_MAIN
+allow_live: false
+
+instance:
+  instance_id: "sinopac_main"
+  display_name: "永豐主帳戶"
+  ui_theme_color: "#B91C1C"
+  bind_host: "127.0.0.1"
+  bind_port: 8001
+  db_path: "data/sinopac_observe.db"
+  lock_file: "data/sinopac_main.lock"
+
+broker:
+  type: "sinopac"
+  account_alias: "SINOPAC_FUT_MAIN"
+  env_file: ".env.sinopac"
+
+accounts:
+  - alias: SINOPAC_FUT_MAIN
+    broker_id: "F002000"
+    account_id: "REPLACE_WITH_SINOPAC_FUT_ACCOUNT_ID"
+    allowed_products:
+      - TMF
+      - MXF
+      - TXF
+      - TXO
+
+poll:
+  position_poll_ms: 5000
+  margin_poll_ms: 15000
+  query_timeout_ms: 5000
+  position_stale_ms: 15000
+  margin_stale_ms: 45000
+  read_retry_delays_s: [2, 5, 10]
+
+retention:
+  system_log_days: 30
+  audit_days: 365
+  backup_days: 30
+
+execution:
+  price_type: LMT
+  order_type: IOC
+  octype: Cover
+  auto_resubmit: false
+  max_order_qty: 5
+  max_session_orders: 10
+  max_slippage_ticks: 2
+  max_spread_ticks: 5
+  max_quote_age_ms: 3000
+  signal_ttl_ms: 2000
+  order_ack_timeout_ms: 5000
+  reconcile_timeout_ms: 30000
+  expiry_cutoff_buffer_s: 300
+
+telegram:
+  enabled: true
+  min_severity: HIGH
+  notify_on_observe_trigger: true
+  notify_on_combo_filled: true
+  rate_limit_per_minute: 15
+  fallback_to_smtp_on_fail: true
+
+groups: []
+rules: []
+
+alerts:
+  min_available_margin_twd: "150000"
+  min_risk_indicator_pct: "120"
+  account_loss_twd: "30000"
+  notification_channels:
+    - LOCAL
+    - TELEGRAM
+
+logging:
+  dir: "./LOGS"
+  level: INFO
+  rotate_daily: true
+  compress: true
+
+storage:
+  data_dir: "./data"
+  backup_dir: "./backups"
+  min_free_mib: 512
+
+api:
+  host: "127.0.0.1"
+  port: 8001
+  session_ttl_minutes: 60
+  require_https_cookie: false

@@ -77,6 +77,8 @@ class AlertService:
         channels: list[str],
         environment_name: str = "REPLAY",
         account_mask: str = "****",
+        broker_label: str = "SINOPAC",
+        instance_name: str = "",
         telegram_config: TelegramConfig | None = None,
         telegram_notifier: TelegramNotifier | None = None,
         clock: Clock | None = None,
@@ -87,6 +89,8 @@ class AlertService:
         self._account_alias = account_alias
         self._account_mask = account_mask
         self._environment_name = environment_name
+        self._broker_label = broker_label.upper()
+        self._instance_name = instance_name
         self._channels = [c.upper() for c in channels]
         self._tg_cfg = telegram_config or TelegramConfig()
         self._tg = telegram_notifier or TelegramNotifier()
@@ -260,6 +264,8 @@ class AlertService:
                             trace_id=alert.trace_id,
                             contract_key=alert.contract_key,
                             taipei_time=to_taipei_iso(from_utc_us(alert.created_at_us)),
+                            broker_label=self._broker_label,
+                            instance_name=self._instance_name,
                         )
                         self._tg.send_html(html_msg)
                         d_row.delivery_state = "DELIVERED"
@@ -318,7 +324,7 @@ class AlertService:
 
                 elif d_row.channel == "SMTP":
                     processed += 1
-                    subject = f"[Shioaji-Guard {alert.severity}] {alert.code} ({alert.account_alias})"
+                    subject = f"[Guard {alert.severity}][{self._broker_label}][{self._environment_name}] {alert.code} ({alert.account_alias})"
                     body = f"時間：{to_taipei_iso(from_utc_us(alert.created_at_us))}\n追蹤碼：{alert.trace_id}\n訊息：{alert.message}\n"
                     try:
                         self._send_smtp(subject, body)

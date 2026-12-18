@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { api, setCsrfToken } from './api';
 import type {
   AlertRow,
   AuditRow,
+  HealthPayload,
   OrdersPayload,
   OverviewPayload,
   PositionsPayload,
@@ -40,7 +41,26 @@ watch(user, (val) => {
 });
 
 const activeTab = ref<'P01' | 'P02' | 'P03' | 'P04'>('P01');
+const healthMeta = ref<HealthPayload | null>(null);
 const overview = ref<OverviewPayload | null>(null);
+
+const instanceMeta = computed(() => overview.value?.instance ?? healthMeta.value?.instance ?? null);
+const currentEnv = computed(() => overview.value?.environment ?? healthMeta.value?.environment ?? '');
+const themeColor = computed(() => instanceMeta.value?.ui_theme_color || '#B91C1C');
+
+function syncDocumentTitle() {
+  const inst = instanceMeta.value;
+  const env = currentEnv.value;
+  if (inst && env) {
+    document.title = `[${inst.broker_label}][${env}] ${inst.display_name} - Guard`;
+  } else {
+    document.title = '期權帳務與自動平倉系統 - Guard v3.0';
+  }
+}
+
+watch([instanceMeta, currentEnv], () => {
+  syncDocumentTitle();
+});
 const positions = ref<PositionsPayload>({ status: 'STALE', last_success_at: null, last_error: null, items: [], groups: [] });
 const rules = ref<RuleItem[]>([]);
 const orders = ref<OrdersPayload>({ intents: [], broker_orders: [] });
@@ -168,10 +188,17 @@ function envBadgeClass(env: string) {
 onMounted(async () => {
   void focusLoginField();
   try {
+    healthMeta.value = await api.getHealth();
+    syncDocumentTitle();
+  } catch {
+    // 忽略 health 載入失敗
+  }
+  try {
     const s = await api.getSession();
     setCsrfToken(s.csrf_token);
     user.value = s;
     await refreshAll();
+    syncDocumentTitle();
     connectWs();
   } catch {
     // 尚未登入，將鍵盤焦點依帳號是否有值導向帳號或密碼欄
@@ -197,10 +224,15 @@ onUnmounted(() => {
 <template>
   <!-- 登入畫面 -->
   <div v-if="!user" style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px">
-    <div class="card" style="max-width:420px;width:100%;padding:24px">
-      <h2 style="margin:0 0 6px">永豐期權帳務與自動平倉系統</h2>
+    <div class="card" :style="{ maxWidth: '440px', width: '100%', padding: '24px', borderTop: '5px solid ' + themeColor }">
+      <div v-if="instanceMeta" style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+        <span class="badge" :style="{ background: themeColor, color: '#fff' }">[{{ instanceMeta.broker_label }}]</span>
+        <span class="badge" :class="envBadgeClass(currentEnv)">{{ currentEnv }}</span>
+        <span class="mono" style="font-size:12px;color:var(--muted)">{{ instanceMeta.display_name }}</span>
+      </div>
+      <h2 style="margin:0 0 6px">多券商期權帳務與自動平倉系統</h2>
       <p style="margin:0 0 16px;color:var(--muted);font-size:13px">
-        Shioaji Guard v2.0 ｜ 僅限授權操作者或唯讀檢視者登入
+        Guard v3.0 獨立實例 ｜ 僅限授權操作者或唯讀檢視者登入
       </p>
       <div v-if="loginErr" class="banner banner-danger">{{ loginErr }}</div>
       <form @submit.prevent="handleLogin" style="display:flex;flex-direction:column;gap:12px">
@@ -222,10 +254,17 @@ onUnmounted(() => {
 
   <!-- 主系統畫面 -->
   <div v-else>
-    <!-- 固定頂部安全狀態列 (SA 第 3 節) -->
-    <header class="sticky-header">
+    <!-- 固定頂部安全狀態列 (SA v3.0 第 3 節：券商專屬識別色與標籤防誤操作) -->
+    <header class="sticky-header" :style="{ borderBottom: '3px solid ' + themeColor }">
       <div class="header-group">
-        <strong style="font-size:15px">Shioaji Guard</strong>
+        <span
+          v-if="instanceMeta"
+          class="badge"
+          :style="{ background: themeColor, color: '#fff', fontWeight: 700 }"
+        >
+          [{{ instanceMeta.broker_label }}] {{ instanceMeta.display_name }}
+        </span>
+        <strong v-else style="font-size:15px">Guard</strong>
         <template v-if="overview">
           <span class="badge" :class="envBadgeClass(overview.environment)">
             {{ overview.environment }}

@@ -45,9 +45,13 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         return 2
 
     acct = cfg.selected_account()
+    inst = cfg.resolved_instance()
     print("[VALIDATE_OK] 設定契約驗證通過！")
+    print(f"  實例代號 (instance_id) : {inst.instance_id} ({inst.display_name}, 主題色={inst.ui_theme_color})")
+    print(f"  券商介面 (broker.type) : {cfg.resolved_broker_type()}")
     print(f"  環境模式 (environment) : {cfg.environment.value}")
     print(f"  帳戶別名 (account)     : {acct.alias} ({acct.broker_id} / ****{acct.account_id[-4:]})")
+    print(f"  監聽位址 (bind)        : {cfg.effective_host()}:{cfg.effective_port()}")
     print(f"  允許實單 (allow_live)  : {cfg.allow_live}")
     print(f"  資料庫路徑 (db_path)   : {cfg.db_path()}")
     print(f"  日誌目錄 (logging.dir) : {cfg.logging.dir}")
@@ -57,14 +61,20 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    if args.env_file and Path(args.env_file).exists():
-        load_dotenv(args.env_file, override=False)
-
     try:
         cfg = load_config_file(args.config)
     except ConfigValidationError as exc:
         print(f"[CONFIG_ERROR] {exc}", file=sys.stderr)
         return 2
+
+    # 優先載入命令列 --env-file；若未手動覆蓋且設定檔指定 broker.env_file，則載入該實例專屬 .env
+    env_file = args.env_file
+    if env_file is None and cfg.broker and cfg.broker.env_file:
+        env_file = cfg.broker.env_file
+    if env_file is None:
+        env_file = ".env"
+    if Path(env_file).exists():
+        load_dotenv(env_file, override=False)
 
     engine = GuardEngine(
         cfg,
@@ -80,12 +90,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     start_info = engine.start(start_background_threads=True)
     app = create_app(engine)
 
-    host = args.host or cfg.api.host
-    port = args.port or cfg.api.port
+    host = args.host or cfg.effective_host()
+    port = args.port or cfg.effective_port()
+    inst = cfg.resolved_instance()
     engine.logger.info(
         "cli",
         "SERVER_STARTING",
-        f"啟動儀表板伺服器 http://{host}:{port}（模式={start_info['environment']}，帳戶={start_info['account_alias']}）",
+        f"啟動 [{cfg.resolved_broker_type().upper()}] 實例 {inst.instance_id} 儀表板伺服器 http://{host}:{port}（模式={start_info['environment']}，帳戶={start_info['account_alias']}）",
     )
     try:
         uvicorn.run(app, host=host, port=port, log_level="warning")
@@ -163,6 +174,100 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_kgi_poc(args: argparse.Namespace) -> int:
+    """
+    v3.0 K0 凱基 PoC 探測命令：
+    1. 檢查 Linux `libCGCrypt.so` 憑證簽章動態庫載入狀態。
+    2. 檢查 `kgisuperpy` SDK 安裝版本與 `login / set_FutAccount / SWQuote / FutAccount / FutOrder` 介面簽章。
+    3. 檢查凱基 SIM 開放時段（台灣營業日 10:00–22:00）。
+    4. 若 `.env.kgi` 已提供 `KGI_PERSON_ID`、`KGI_PASSWORD` 與 `KGI_ACCOUNT_ID` 且指定 `--live-probe`，
+       進一步連線凱基執行唯讀 `Margin / PositionDetail` 與 `SWQuote` 封包欄位實測。
+    """
+    import inspect
+
+    from shioaji_guard.adapters.kgi_adapter import is_kgi_sim_open, verify_lib_cg_crypt_loadable
+
+    env_path = Path(args.env_file) if args.env_file else Path(".env.kgi")
+    if env_path.exists():
+        load_dotenv(env_path, override=False)
+
+    print("=== [K0 PoC] 凱基期貨 Linux 環境與 SDK 探測 ===")
+    # 1. libCGCrypt.so
+    ca_ok, ca_detail = verify_lib_cg_crypt_loadable(args.lib_path)
+    print(f"[1/4] Linux libCGCrypt.so 簽章自檢 : {'OK' if ca_ok else 'MISSING/FAIL'} -> {ca_detail}")
+
+    # 2. SIM 開放時段
+    now_utc = datetime.now(timezone.utc)
+    sim_ok, sim_detail = is_kgi_sim_open(now_utc)
+    print(f"[2/4] 凱基 SIM 測試時段檢查        : {'OPEN' if sim_ok else 'CLOSED'} -> {sim_detail}")
+
+    # 3. kgisuperpy SDK 結構檢查
+    try:
+        import kgisuperpy as kgi  # type: ignore[import-not-found]
+    except Exception as exc:
+        print(f"[3/4] kgisuperpy SDK 匯入          : FAILED ({type(exc).__name__}: {exc})")
+        print("      請於獨立虛擬環境安裝：.venv-kgi/bin/pip install -e '.[kgi]'")
+        return 2
+
+    ver = getattr(kgi, "__version__", "unknown")
+    public_attrs = sorted(a for a in dir(kgi) if not a.startswith("_"))
+    print(f"[3/4] kgisuperpy SDK 匯入          : OK (version={ver})")
+    print(f"      頂層公開屬性 ({len(public_attrs)})     : {', '.join(public_attrs[:30])}")
+    if hasattr(kgi, "login"):
+        try:
+            print(f"      kgi.login 簽章               : {inspect.signature(kgi.login)}")
+        except (TypeError, ValueError):
+            pass
+    for mod_name in ("SWQuote", "FutQuote", "FutAccount", "FutOrder"):
+        obj = getattr(kgi, mod_name, None)
+        if obj is not None:
+            sub_attrs = sorted(a for a in dir(obj) if not a.startswith("_"))
+            print(f"      kgi.{mod_name:<10} 公開成員     : {', '.join(sub_attrs[:20])}")
+
+    # 4. 憑證／連線實測狀態
+    has_creds = bool(os.environ.get("KGI_PERSON_ID", "").strip() and os.environ.get("KGI_PASSWORD", "").strip())
+    print(f"[4/4] .env.kgi 登入憑證檢查        : {'READY' if has_creds else 'NOT_CONFIGURED'} (env_file={env_path})")
+    if not has_creds:
+        print("      提示：尚未於 .env.kgi 設定 KGI_PERSON_ID / KGI_PASSWORD / KGI_ACCOUNT_ID，僅完成離線 SDK 與簽章庫探測。")
+        return 0 if ca_ok else 1
+
+    if not args.live_probe:
+        print("      提示：偵測到憑證，若要連線凱基主機實測 SWQuote 封包欄位，請加上 --live-probe。")
+        return 0
+
+    person_id = os.environ["KGI_PERSON_ID"].strip()
+    password = os.environ["KGI_PASSWORD"].strip()
+    acct_id = os.environ.get("KGI_ACCOUNT_ID", "").strip()
+    is_sim = bool(args.sim)
+    if is_sim and not sim_ok:
+        print(f"[ABORT] {sim_detail}")
+        return 3
+
+    print(f"[LIVE_PROBE] 正在連線凱基主機 (simulation={is_sim})...")
+    api = kgi.login(person_id, password, is_sim)
+    try:
+        print(f"      api 公開成員                 : {', '.join(sorted(a for a in dir(api) if not a.startswith('_'))[:30])}")
+        if acct_id and hasattr(api, "set_FutAccount"):
+            api.set_FutAccount(acct_id)
+            print(f"      set_FutAccount(****{acct_id[-4:]}) : OK")
+        swq = getattr(api, "SWQuote", None)
+        if swq is not None:
+            print(f"      api.SWQuote 公開成員         : {', '.join(sorted(a for a in dir(swq) if not a.startswith('_'))[:25])}")
+        fa = getattr(api, "FutAccount", None)
+        if fa is not None:
+            print(f"      api.FutAccount 公開成員      : {', '.join(sorted(a for a in dir(fa) if not a.startswith('_'))[:25])}")
+        fo = getattr(api, "FutOrder", None)
+        if fo is not None:
+            print(f"      api.FutOrder 公開成員        : {', '.join(sorted(a for a in dir(fo) if not a.startswith('_'))[:25])}")
+    finally:
+        if hasattr(api, "logout"):
+            try:
+                api.logout()
+            except Exception:
+                pass
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="shioaji-guard", description="永豐期權帳務與自動平倉系統 CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -173,7 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="啟動核心引擎與儀表板伺服器")
     p_run.add_argument("--config", required=True, help="主設定 YAML 檔案路徑")
-    p_run.add_argument("--env-file", default=".env", help="環境變數檔路徑（預設 .env）")
+    p_run.add_argument("--env-file", default=None, help="環境變數檔路徑（未指定時優先讀 broker.env_file，否則 .env）")
     p_run.add_argument("--host", default=None, help="覆蓋監聽位址")
     p_run.add_argument("--port", type=int, default=None, help="覆蓋監聽埠號")
     p_run.add_argument("--no-lock", action="store_true", help="停用單實例互斥鎖（僅供測試）")
@@ -201,6 +306,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--config", required=True, help="主設定 YAML 檔案路徑")
     p_cl.add_argument("--dry-run", action="store_true", help="僅試算不實際刪除")
     p_cl.set_defaults(func=_cmd_cleanup)
+
+    p_k0 = sub.add_parser("kgi-poc", help="執行 v3.0 K0 凱基 PoC 探測（libCGCrypt.so / kgisuperpy / SWQuote）")
+    p_k0.add_argument("--env-file", default=".env.kgi", help="凱基環境變數檔路徑（預設 .env.kgi）")
+    p_k0.add_argument("--lib-path", default=None, help="手動指定 libCGCrypt.so 檔案路徑")
+    p_k0.add_argument("--live-probe", action="store_true", help="連線凱基主機進行唯讀介面探測")
+    p_k0.add_argument("--sim", action="store_true", help="搭配 --live-probe 使用凱基 SIM 測試主機")
+    p_k0.set_defaults(func=_cmd_kgi_poc)
 
     return p
 

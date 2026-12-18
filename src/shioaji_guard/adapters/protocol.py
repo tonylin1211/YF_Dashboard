@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Callable, Protocol
 
@@ -36,8 +37,29 @@ class BrokerRateLimitError(RuntimeError):
     """超過內部或券商 API 呼叫頻率預算。"""
 
 
+@dataclass(frozen=True, slots=True)
+class BrokerCapabilities:
+    """
+    v3.0 FR17 券商能力宣告（唯讀不可變）：
+    啟動時由對應 Adapter 宣告，引擎與前端據此動態提示限制與保護邊界，嚴禁以假值繞過未支援功能。
+    """
+
+    broker_type: str                     # "sinopac" | "kgi" | "replay"
+    broker_label: str                    # "SINOPAC" | "KGI" | "REPLAY"
+    supports_sim_combo_order: bool       # 永豐 False；凱基待 PoC 實測
+    supports_native_spread_key: bool     # 永豐 False；凱基 True (spKey)
+    sim_trading_hours_only: bool         # 凱基 True（營業日 10:00-22:00）
+    sim_hours_note: str = ""             # 模擬環境時段或限制說明
+    min_order_interval_ms: int = 0       # 凱基 SIM 須 >= 1000 ms
+    max_quote_subscriptions: int = 160   # 單實例行情訂閱安全上限
+
+
 class BrokerAdapter(Protocol):
-    """統一券商介接介面（Replay / SIM / OBSERVE / LIVE 皆實作此協議）。"""
+    """統一券商介接介面（Replay / Shioaji / KGI 皆實作此協議）。"""
+
+    @property
+    def capabilities(self) -> BrokerCapabilities:
+        ...
 
     @property
     def is_connected(self) -> bool:
@@ -45,6 +67,9 @@ class BrokerAdapter(Protocol):
 
     @property
     def account(self) -> AccountIdentity | None:
+        ...
+
+    def verify_ca_signing(self) -> tuple[bool, str]:
         ...
 
     def set_callbacks(

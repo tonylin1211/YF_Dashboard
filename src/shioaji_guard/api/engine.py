@@ -31,13 +31,13 @@ from typing import Any
 
 from sqlalchemy import select
 
+from shioaji_guard.adapters.factory import create_broker_adapter
 from shioaji_guard.adapters.protocol import BrokerAdapter
 from shioaji_guard.adapters.replay_adapter import ReplayBrokerAdapter
-from shioaji_guard.adapters.shioaji_adapter import ShioajiBrokerAdapter
 from shioaji_guard.audit.notifier import AlertService
 from shioaji_guard.audit.telegram import TelegramNotifier
 from shioaji_guard.bootstrap.config import GuardConfig, export_safe_rules_yaml
-from shioaji_guard.bootstrap.lock import SingleInstanceLock
+from shioaji_guard.bootstrap.lock import MultiInstanceGuardLock
 from shioaji_guard.bootstrap.logging_setup import GuardLogger, setup_guard_logging
 from shioaji_guard.db.models import (
     ActivationRow,
@@ -156,10 +156,13 @@ class GuardEngine:
         self.calendar = calendar or build_taifex_exchange_calendar()
         self.enable_replay_ticker = enable_replay_ticker and cfg.environment == EnvironmentMode.REPLAY
 
-        # 1. 結構化 JSONL 日誌（依 ./LOGS/YYYY-MM-DD/app.jsonl 整理）
+        self._inst_cfg = cfg.resolved_instance()
+        service_log_name = f"app_{self._inst_cfg.instance_id}" if cfg.instance is not None else "app"
+
+        # 1. 結構化 JSONL 日誌（依 ./LOGS/YYYY-MM-DD/<service>.jsonl 整理）
         self.logger: GuardLogger = setup_guard_logging(
             log_dir=cfg.logging.dir,
-            service="app",
+            service=service_log_name,
             mode=cfg.environment.value,
             level=cfg.logging.level,
             rotate_daily=cfg.logging.rotate_daily,
@@ -167,9 +170,15 @@ class GuardEngine:
             clock=self.clock,
         )
 
-        # 2. 單實例互斥鎖
-        self._instance_lock: SingleInstanceLock | None = (
-            SingleInstanceLock(cfg.lock_path()) if use_instance_lock else None
+        # 2. v3.0 多實例三層互斥鎖（實例鎖 + SQLite DB 鎖 + 本機綁定 Port 鎖，防共用衝突 T34）
+        self._instance_lock: MultiInstanceGuardLock | None = (
+            MultiInstanceGuardLock(
+                instance_lock_path=cfg.lock_path(),
+                db_lock_path=cfg.db_lock_path(),
+                port_lock_path=cfg.port_lock_path(),
+            )
+            if use_instance_lock
+            else None
         )
 
         # 3. 資料庫與完整性檢查
@@ -182,28 +191,13 @@ class GuardEngine:
             clock=self.clock,
         )
 
-        # 4. Broker Adapter 選擇
-        binding = cfg.selected_account()
+        # 4. Broker Adapter 延遲匯入工廠（sinopac / kgi / replay 依設定隔離載入）
         if adapter is not None:
             self.adapter = adapter
-        elif cfg.environment == EnvironmentMode.REPLAY:
-            self.adapter = ReplayBrokerAdapter(
-                account_alias=binding.alias,
-                broker_id=binding.broker_id,
-                account_id=binding.account_id,
-                clock=self.clock,
-            )
         else:
-            self.adapter = ShioajiBrokerAdapter(
-                mode=cfg.environment,
-                account_alias=binding.alias,
-                broker_id=binding.broker_id,
-                account_id=binding.account_id,
-                allowed_products=binding.allowed_products,
-                clock=self.clock,
-                logger=self.logger,
-            )
+            self.adapter = create_broker_adapter(cfg, clock=self.clock, logger=self.logger)
 
+        caps = self.adapter.capabilities
         # 5. 領域管理器
         self.tracker = PortfolioTracker(account_alias=cfg.account_alias)
         self.telegram = TelegramNotifier()
@@ -212,6 +206,8 @@ class GuardEngine:
             account_alias=cfg.account_alias,
             channels=cfg.alerts.notification_channels,
             environment_name=cfg.environment.value,
+            broker_label=caps.broker_label,
+            instance_name=f"{self._inst_cfg.display_name} ({self._inst_cfg.instance_id})",
             telegram_config=cfg.telegram,
             telegram_notifier=self.telegram,
             clock=self.clock,
@@ -1112,10 +1108,33 @@ class GuardEngine:
 
         disk_ok, free_mib = self.repo.check_disk_space()
 
+        caps = self.adapter.capabilities
+        ca_ok, ca_detail = self.adapter.verify_ca_signing()
         return {
             "server_time_utc": now_utc.isoformat(),
             "environment": self.cfg.environment.value,
             "allow_live": self.cfg.allow_live,
+            "instance": {
+                "instance_id": self._inst_cfg.instance_id,
+                "display_name": self._inst_cfg.display_name,
+                "ui_theme_color": self._inst_cfg.ui_theme_color,
+                "broker_type": caps.broker_type,
+                "broker_label": caps.broker_label,
+                "bind_host": self.cfg.effective_host(),
+                "bind_port": self.cfg.effective_port(),
+            },
+            "capabilities": {
+                "broker_type": caps.broker_type,
+                "broker_label": caps.broker_label,
+                "supports_sim_combo_order": caps.supports_sim_combo_order,
+                "supports_native_spread_key": caps.supports_native_spread_key,
+                "sim_trading_hours_only": caps.sim_trading_hours_only,
+                "sim_hours_note": caps.sim_hours_note,
+                "min_order_interval_ms": caps.min_order_interval_ms,
+                "max_quote_subscriptions": caps.max_quote_subscriptions,
+                "ca_signing_ok": ca_ok,
+                "ca_signing_detail": ca_detail,
+            },
             "account": {
                 "alias": acct.alias if acct else self.cfg.account_alias,
                 "masked_account_id": acct.masked_account_id if acct else "****",
@@ -1574,9 +1593,20 @@ class GuardEngine:
             sorted_lat = sorted(self._eval_latencies_ms)
             idx = min(len(sorted_lat) - 1, int(len(sorted_lat) * 0.95))
             p95 = round(sorted_lat[idx], 3)
+        caps = self.adapter.capabilities
+        acct = self.adapter.account
         return {
             "status": "OK" if disk_ok else "DEGRADED",
             "environment": self.cfg.environment.value,
+            "instance": {
+                "instance_id": self._inst_cfg.instance_id,
+                "display_name": self._inst_cfg.display_name,
+                "ui_theme_color": self._inst_cfg.ui_theme_color,
+                "broker_type": caps.broker_type,
+                "broker_label": caps.broker_label,
+                "account_alias": self.cfg.account_alias,
+                "masked_account_id": acct.masked_account_id if acct else "****",
+            },
             "halted": self.gate.is_halted,
             "heartbeat_at": from_utc_us(rt.heartbeat_us).isoformat() if rt.heartbeat_us else None,
             "disk_ok": disk_ok,

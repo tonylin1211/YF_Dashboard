@@ -39,6 +39,8 @@ class RawBrokerPosition:
     currency: str = "TWD"
     is_special_daytrade: bool = False
     is_unrecognized_combo: bool = False
+    native_spread_key: str | None = None
+    native_spread_leg2: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +137,8 @@ class PortfolioTracker:
                     is_unrecognized_combo=p.is_unrecognized_combo,
                     classification=Classification.GROUPED,
                     group_id=group_id,
+                    native_spread_key=p.native_spread_key,
+                    native_spread_leg2=p.native_spread_leg2,
                 )
 
     def set_classification(self, position_key: str, classification: Classification) -> None:
@@ -168,6 +172,8 @@ class PortfolioTracker:
                 is_unrecognized_combo=p.is_unrecognized_combo,
                 classification=classification,
                 group_id=self._group_by_position.get(position_key),
+                native_spread_key=p.native_spread_key,
+                native_spread_leg2=p.native_spread_leg2,
             )
 
     def has_opposite_side_position(self, contract_key: str, side: Side) -> bool:
@@ -261,6 +267,8 @@ class PortfolioTracker:
                 is_unrecognized_combo=raw.is_unrecognized_combo,
                 classification=cls_val,
                 group_id=grp_id,
+                native_spread_key=raw.native_spread_key,
+                native_spread_leg2=raw.native_spread_leg2,
             )
 
         # 檢查已消失（歸零或到期）的舊部位 -> 使舊授權全面失效（T03 / T11）

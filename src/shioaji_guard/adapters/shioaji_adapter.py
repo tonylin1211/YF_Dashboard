@@ -30,6 +30,7 @@ from typing import Any, Callable
 from shioaji_guard.adapters.protocol import (
     AccountNotFoundError,
     BrokerAuthError,
+    BrokerCapabilities,
     BrokerRateLimitError,
 )
 from shioaji_guard.bootstrap.logging_setup import GuardLogger, redact_text
@@ -150,6 +151,26 @@ class ShioajiBrokerAdapter:
         self._on_fill: Callable[[FillEvent], None] | None = None
         self._on_disconnect: Callable[[str], None] | None = None
         self._quote_seq = 0
+
+    @property
+    def capabilities(self) -> BrokerCapabilities:
+        return BrokerCapabilities(
+            broker_type="sinopac",
+            broker_label="SINOPAC",
+            supports_sim_combo_order=False,
+            supports_native_spread_key=False,
+            sim_trading_hours_only=False,
+            sim_hours_note="永豐 SIM 支援單式模擬委託；place_comboorder 於 SIM 不支援（已於 shioaji 1.8.1 實測確證）",
+            min_order_interval_ms=0,
+            max_quote_subscriptions=self._max_subscriptions,
+        )
+
+    def verify_ca_signing(self) -> tuple[bool, str]:
+        if self.mode in (EnvironmentMode.OBSERVE, EnvironmentMode.SIM):
+            return True, f"SINOPAC_{self.mode.value}_NO_CA_REQUIRED"
+        if self._account_id_obj is not None and self._account_id_obj.signed:
+            return True, "SINOPAC_CA_SIGNED"
+        return False, "永豐 LIVE 憑證尚未簽章啟用 (signed=False)"
 
     @property
     def is_connected(self) -> bool:

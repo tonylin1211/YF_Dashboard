@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shioaji-guard"
-version = "1.0.0"
-description = "永豐期權帳務與自動平倉系統 (SA/SD v1.0)"
+version = "3.0.0"
+description = "多券商期權帳務與自動平倉系統（單一程式碼庫＋永豐／凱基雙獨立實例 v3.0）"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
@@ -23,6 +23,12 @@ dependencies = [
 shioaji = [
     "shioaji>=1.7.6",
 ]
+sinopac = [
+    "shioaji>=1.7.6",
+]
+kgi = [
+    "kgisuperpy",
+]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
@@ -30,6 +36,7 @@ dev = [
 
 [project.scripts]
 shioaji-guard = "shioaji_guard.cli:main"
+guard-server = "shioaji_guard.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/shioaji_guard"]

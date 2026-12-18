@@ -1,0 +1,16 @@
+[Unit]
+Description=Option Guard - Sinopac Futures Instance (Port 8001)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tonymint223/Gemini/Monitor_Dashboard
+EnvironmentFile=/home/tonymint223/Gemini/Monitor_Dashboard/.env.sinopac
+ExecStart=/home/tonymint223/Gemini/Monitor_Dashboard/.venv-sinopac/bin/guard-server run --config config/sinopac.observe.local.yaml --env-file .env.sinopac
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -320,16 +320,27 @@ class SpreadManager:
         position_details: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """
-        依 `(expiry_date, right)` 偵測未分配的賣近買遠垂直價差候選：
-        - 恰為 1 賣 1 買且符合賣近買遠條件 -> `suggestions` (`unambiguous=True`)。
-        - 同到期同權別存在 >=2 賣或 >=2 買（具配對歧義）-> `ambiguous_buckets`（絕不自動猜配！）。
+        偵測未分配的賣近買遠垂直價差候選（v2.0 歧義拒猜 + v3.0 FR18 凱基原生 `spKey` 增強）：
+        1. 若券商提供原生組合鍵（如凱基 `spKey`），優先依 `native_spread_key` 精準配對兩腳為無歧義候選（`source="BROKER_NATIVE_SPKEY"`）；
+           若同一 `spKey` 僅剩單腳，標記於 `broken_native_pairs` 提醒檢查，其餘降級由後續邏輯處理。
+        2. 其餘無 `native_spread_key` 的部位依 `(expiry_date, right)` 分組：
+           - 恰為 1 賣 1 買且符合賣近買遠條件 -> `suggestions` (`unambiguous=True`)。
+           - 同到期同權別存在 >=2 賣或 >=2 買（具配對歧義）-> `ambiguous_buckets`（絕不自動猜配！）。
         """
         alloc_map = self.get_allocated_qty_map()
         details_by_code: dict[str, list[dict[str, Any]]] = {}
         for d in position_details or []:
             details_by_code.setdefault(str(d.get("code", "")), []).append(d)
 
-        buckets: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
+        suggestions: list[dict[str, Any]] = []
+        ambiguous_buckets: list[dict[str, Any]] = []
+        broken_native_pairs: list[dict[str, Any]] = []
+
+        # 收集所有尚有未分配口數之 TXO 部位
+        rem_qty_map: dict[str, int] = {}
+        leg_info_map: dict[str, dict[str, Any]] = {}
+        native_groups: dict[str, dict[str, list[str]]] = {}
+
         for pk, p in positions.items():
             inst = instruments.get(p.contract_key)
             if inst is None or inst.product_code.upper() != "TXO" or inst.right is None or inst.strike is None:
@@ -338,25 +349,80 @@ class SpreadManager:
             rem = max(0, p.qty - used)
             if rem <= 0:
                 continue
+            rem_qty_map[pk] = rem
+            leg_info_map[pk] = {
+                "position_key": pk,
+                "contract_key": p.contract_key,
+                "broker_code": p.broker_code,
+                "side": p.side.value,
+                "strike": str(inst.strike),
+                "total_qty": p.qty,
+                "allocated_qty": used,
+                "unallocated_qty": rem,
+                "avg_price": str(p.avg_price),
+                "native_spread_key": p.native_spread_key,
+                "lots": details_by_code.get(p.broker_code, []),
+            }
+            if p.native_spread_key:
+                ng = native_groups.setdefault(p.native_spread_key, {"SHORT": [], "LONG": []})
+                ng[p.side.value].append(pk)
+
+        # 第一階段：優先處理券商原生 spKey（如凱基 PositionDetail）
+        for sp_key, legs in sorted(native_groups.items()):
+            s_pks = legs["SHORT"]
+            l_pks = legs["LONG"]
+            if len(s_pks) == 1 and len(l_pks) == 1:
+                s0 = leg_info_map[s_pks[0]]
+                l0 = leg_info_map[l_pks[0]]
+                s_inst = instruments[s0["contract_key"]]
+                l_inst = instruments[l0["contract_key"]]
+                try:
+                    strat, width = validate_credit_spread_pair(
+                        s_inst, l_inst, Decimal(s0["avg_price"]), Decimal(l0["avg_price"])
+                    )
+                    sug_qty = min(rem_qty_map[s_pks[0]], rem_qty_map[l_pks[0]])
+                    if sug_qty > 0:
+                        suggestions.append(
+                            {
+                                "unambiguous": True,
+                                "source": "BROKER_NATIVE_SPKEY",
+                                "native_spread_key": sp_key,
+                                "expiry_date": s_inst.expiry_date.isoformat(),
+                                "right": s_inst.right.value if s_inst.right else "",
+                                "strategy_type": strat.value,
+                                "strike_width": str(width),
+                                "suggested_qty": sug_qty,
+                                "short_leg": s0,
+                                "long_leg": l0,
+                                "entry_net_credit": str(Decimal(s0["avg_price"]) - Decimal(l0["avg_price"])),
+                            }
+                        )
+                        rem_qty_map[s_pks[0]] -= sug_qty
+                        rem_qty_map[l_pks[0]] -= sug_qty
+                except ValueError:
+                    pass
+            elif (len(s_pks) + len(l_pks)) == 1:
+                only_pk = (s_pks + l_pks)[0]
+                broken_native_pairs.append(
+                    {
+                        "native_spread_key": sp_key,
+                        "remaining_leg": leg_info_map[only_pk],
+                        "reason": f"券商原生組合鍵 {sp_key} 僅偵測到單腳（疑似缺腳或已部分平倉）",
+                    }
+                )
+
+        # 第二階段：剩餘未配對部位依 (expiry_date, right) 執行嚴格無歧義判定
+        buckets: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
+        for pk, rem in rem_qty_map.items():
+            if rem <= 0:
+                continue
+            p = positions[pk]
+            inst = instruments[p.contract_key]
+            assert inst.right is not None
             bkey = (inst.expiry_date.isoformat(), inst.right.value)
             b = buckets.setdefault(bkey, {"SHORT": [], "LONG": []})
-            b[p.side.value].append(
-                {
-                    "position_key": pk,
-                    "contract_key": p.contract_key,
-                    "broker_code": p.broker_code,
-                    "side": p.side.value,
-                    "strike": str(inst.strike),
-                    "total_qty": p.qty,
-                    "allocated_qty": used,
-                    "unallocated_qty": rem,
-                    "avg_price": str(p.avg_price),
-                    "lots": details_by_code.get(p.broker_code, []),
-                }
-            )
-
-        suggestions: list[dict[str, Any]] = []
-        ambiguous_buckets: list[dict[str, Any]] = []
+            info = {**leg_info_map[pk], "unallocated_qty": rem}
+            b[p.side.value].append(info)
 
         for (exp_s, right_s), legs in sorted(buckets.items()):
             shorts = legs["SHORT"]
@@ -374,6 +440,8 @@ class SpreadManager:
                     suggestions.append(
                         {
                             "unambiguous": True,
+                            "source": "SINGLE_PAIR_BUCKET",
+                            "native_spread_key": None,
                             "expiry_date": exp_s,
                             "right": right_s,
                             "strategy_type": strat.value,
@@ -399,7 +467,11 @@ class SpreadManager:
                     }
                 )
 
-        return {"suggestions": suggestions, "ambiguous_buckets": ambiguous_buckets}
+        return {
+            "suggestions": suggestions,
+            "ambiguous_buckets": ambiguous_buckets,
+            "broken_native_pairs": broken_native_pairs,
+        }
 
     # ==================================================================
     # 3. 斷線重連與重啟配對還原演算法 (SD v2.0 第 3.1 節、驗收 T33)

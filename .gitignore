@@ -1,5 +1,7 @@
-# Python & 虛擬環境
+# Python & 虛擬環境（含 v3.0 雙實例獨立虛擬環境）
 .venv/
+.venv-*/
+.venv_*/
 __pycache__/
 *.pyc
 *.pyo
