@@ -177,6 +177,16 @@ class RealizedPnlItem:
 
 
 @dataclass(frozen=True, slots=True)
+class RuleTrailingSnapshot:
+    """期貨單腳規則之高水位 (HWM) 與保本／移動停損停利狀態不可變快照。"""
+
+    hwm_profit_pts: Decimal | None = None
+    hwm_eval_price: Decimal | None = None
+    breakeven_armed: bool = False
+    trailing_armed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class RuleSpec:
     """不可變規則版本規格（對應 YAML rules 項目與 rule_version 表）。"""
 
@@ -199,6 +209,15 @@ class RuleSpec:
     max_order_qty: int
     enabled_candidate: bool = False    # 僅表達草稿／候選狀態，絕不能代替授權
     group_id: str | None = None
+    # 期貨移動保本與移動停損／停利參數（選填，點數制純 Decimal）
+    breakeven_activate_pts: Decimal | None = None
+    breakeven_offset_pts: Decimal | None = None
+    trailing_activate_pts: Decimal | None = None
+    trailing_drawback_pts: Decimal | None = None
+
+    @property
+    def has_trailing(self) -> bool:
+        return self.breakeven_activate_pts is not None or self.trailing_drawback_pts is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +238,7 @@ class EvaluationBasis:
 class EvaluationOutcome:
     """純函式規則估值與單次命中結果。"""
 
-    hit: str | None                    # "SL" / "TP" / None（停損優先）
+    hit: str | None                    # "SL" / "BREAKEVEN_STOP" / "TP" / "TRAILING_STOP" / None（停損優先）
     eval_price: Decimal | None         # 多單=bid，空單=ask
     points_g: Decimal | None           # d * (P - C)
     percent_r: Decimal | None          # 100 * G / C（成本非正為 None）
@@ -228,6 +247,8 @@ class EvaluationOutcome:
     valid_quote: bool
     reject_reason: str | None = None
     spread_ticks: int | None = None
+    next_trailing: RuleTrailingSnapshot | None = None
+    dynamic_trigger_price: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +344,11 @@ class ClosePreview:
     preview_token: str | None
     token_expires_at: datetime | None
     auth_expires_at: datetime | None
+    breakeven_activate_price: Decimal | None = None
+    trailing_activate_price: Decimal | None = None
+    initial_trailing_stop_price: Decimal | None = None
+    observe_mode: bool = False
+    warnings: tuple[str, ...] = ()
 
     @property
     def can_arm(self) -> bool:

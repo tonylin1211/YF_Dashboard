@@ -436,6 +436,23 @@ class SpreadActivationRow(Base):
     state_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
 
 
+class RuleTrailingStateRow(Base):
+    """期貨單腳規則之高水位 (HWM) 與移動保本／移動停損停利狀態硬持久化表。"""
+
+    __tablename__ = "rule_trailing_state"
+
+    activation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    position_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    hwm_profit_pts: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    hwm_eval_price: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    breakeven_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    breakeven_armed_at_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    trailing_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trailing_armed_at_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_valid_eval_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class SpreadTrailingStateRow(Base):
     """垂直價差高水位 (HWM) 與保本／移動停利啟動狀態硬持久化表。"""
 

@@ -509,6 +509,11 @@ def create_app(
             "eval_price": str(p.eval_price) if p.eval_price is not None else None,
             "stop_loss_trigger_price": str(p.trigger_sl_price) if p.trigger_sl_price is not None else None,
             "take_profit_trigger_price": str(p.trigger_tp_price) if p.trigger_tp_price is not None else None,
+            "breakeven_activate_price": str(p.breakeven_activate_price) if p.breakeven_activate_price is not None else None,
+            "trailing_activate_price": str(p.trailing_activate_price) if p.trailing_activate_price is not None else None,
+            "initial_trailing_stop_price": str(p.initial_trailing_stop_price) if p.initial_trailing_stop_price is not None else None,
+            "observe_mode": p.observe_mode,
+            "warnings": list(p.warnings),
             "current_gross_twd": str(p.gross_twd) if p.gross_twd is not None else None,
             "closeable_qty": p.closeable_qty,
             "order_qty": p.planned_qty,
@@ -518,7 +523,11 @@ def create_app(
             "blocking_reasons": list(p.block_reasons),
             "preview_token": p.preview_token,
             "token_expires_at": p.token_expires_at.isoformat() if p.token_expires_at else None,
-            "disclaimer": "自動平倉僅採限價 IOC (LMT/IOC/Cover) 最多送單一次，極端行情下不保證必成或於目標價成交。",
+            "disclaimer": (
+                "目前為 OBSERVE 唯讀觀察模式：啟用後僅進行即時 HWM 移動停損／停利模擬監控與 Telegram 推播，嚴格禁止任何實單送出。"
+                if p.observe_mode
+                else "自動平倉僅採限價 IOC (LMT/IOC/Cover) 最多送單一次，極端行情下不保證必成或於目標價成交。"
+            ),
         }
 
     @app.post("/api/v1/rules/{rule_id}/arm")

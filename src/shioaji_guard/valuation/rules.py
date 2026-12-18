@@ -30,6 +30,7 @@ from shioaji_guard.domain.models import (
     EvaluationOutcome,
     InstrumentSpec,
     RuleSpec,
+    RuleTrailingSnapshot,
 )
 from shioaji_guard.valuation.tick_rules import count_ticks_between, is_valid_tick, step_ticks
 
@@ -98,10 +99,14 @@ def evaluate_rule(
     now_utc: datetime,
     instrument: InstrumentSpec,
     now_mono_ms: float | None = None,
+    trailing: RuleTrailingSnapshot | None = None,
 ) -> EvaluationOutcome:
     """
     純函式規則估值與單次條件判斷（完全對應 SD 第 4.1 節 `evaluate(rule, basis, book)`）。
+    若規則含期貨移動保本／移動停損停利參數，同步推進高水位 (HWM) 並計算動態觸發價；
+    無效五檔絕不污染 HWM 亦不觸發。
     """
+    prev_tr = trailing or RuleTrailingSnapshot()
     ok, reject_reason, spread_ticks = validate_quote_for_rule(
         book,
         now_utc=now_utc,
@@ -121,6 +126,8 @@ def evaluate_rule(
             valid_quote=False,
             reject_reason=reject_reason,
             spread_ticks=spread_ticks,
+            next_trailing=prev_tr if rule.has_trailing else None,
+            dynamic_trigger_price=None,
         )
 
     assert book.bid is not None and book.ask is not None
@@ -136,7 +143,7 @@ def evaluate_rule(
     planned_qty = basis.qty if rule.quantity_mode == QuantityMode.ALL else (rule.quantity or 0)
     order_est_twd = g * Decimal(planned_qty) * basis.multiplier
 
-    # 依四種 metric 判定停損 (SL) 與停利 (TP)
+    # 依四種 metric 判定固定停損 (SL) 與固定停利 (TP)
     if rule.metric == MetricType.PRICE:
         sl = rule.stop_loss is not None and (d * (p - rule.stop_loss)) <= Decimal("0")
         tp = rule.take_profit is not None and (d * (p - rule.take_profit)) >= Decimal("0")
@@ -155,6 +162,8 @@ def evaluate_rule(
                 valid_quote=False,
                 reject_reason="NON_POSITIVE_COST_FOR_PERCENT",
                 spread_ticks=spread_ticks,
+                next_trailing=prev_tr if rule.has_trailing else None,
+                dynamic_trigger_price=None,
             )
         sl = rule.stop_loss is not None and percent_r <= -rule.stop_loss
         tp = rule.take_profit is not None and percent_r >= rule.take_profit
@@ -165,8 +174,59 @@ def evaluate_rule(
     else:
         raise ValueError(f"不支援的 metric：{rule.metric}")
 
-    # 停損優先 (SA 第 4 節 / SD 第 4.1 節)
-    hit = "SL" if sl else ("TP" if tp else None)
+    # 期貨移動保本與移動停損／停利（HWM 僅在有效五檔下單調推進）
+    next_tr: RuleTrailingSnapshot | None = None
+    dyn_trigger_px: Decimal | None = None
+    be_hit = False
+    tr_hit = False
+
+    if rule.has_trailing:
+        if prev_tr.hwm_profit_pts is None or g > prev_tr.hwm_profit_pts:
+            hwm_pts = g
+            hwm_px = p
+        else:
+            hwm_pts = prev_tr.hwm_profit_pts
+            hwm_px = prev_tr.hwm_eval_price
+
+        be_armed = prev_tr.breakeven_armed or (
+            rule.breakeven_activate_pts is not None and hwm_pts >= rule.breakeven_activate_pts
+        )
+        tr_activate = rule.trailing_activate_pts if rule.trailing_activate_pts is not None else Decimal("0")
+        tr_armed = prev_tr.trailing_armed or (
+            rule.trailing_drawback_pts is not None and hwm_pts >= tr_activate
+        )
+
+        next_tr = RuleTrailingSnapshot(
+            hwm_profit_pts=hwm_pts,
+            hwm_eval_price=hwm_px,
+            breakeven_armed=be_armed,
+            trailing_armed=tr_armed,
+        )
+
+        floors: list[Decimal] = []
+        if be_armed:
+            be_off = rule.breakeven_offset_pts if rule.breakeven_offset_pts is not None else Decimal("0")
+            floors.append(be_off)
+            be_hit = g <= be_off
+        if tr_armed and rule.trailing_drawback_pts is not None:
+            tr_floor = hwm_pts - rule.trailing_drawback_pts
+            floors.append(tr_floor)
+            tr_hit = g <= tr_floor
+        if floors:
+            tightest_floor = max(floors)
+            dyn_trigger_px = basis.avg + d * tightest_floor
+
+    # 嚴格觸發優先序：固定硬停損 (SL) > 移動保本 (BREAKEVEN_STOP) > 固定封頂停利 (TP) > 移動停損停利 (TRAILING_STOP)
+    hit: str | None = None
+    if sl:
+        hit = "SL"
+    elif be_hit:
+        hit = "BREAKEVEN_STOP"
+    elif tp:
+        hit = "TP"
+    elif tr_hit:
+        hit = "TRAILING_STOP"
+
     return EvaluationOutcome(
         hit=hit,
         eval_price=p,
@@ -177,6 +237,8 @@ def evaluate_rule(
         valid_quote=True,
         reject_reason=None,
         spread_ticks=spread_ticks,
+        next_trailing=next_tr,
+        dynamic_trigger_price=dyn_trigger_px,
     )
 
 

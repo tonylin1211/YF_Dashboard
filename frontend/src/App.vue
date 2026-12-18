@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue';
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { api, setCsrfToken } from './api';
 import type {
   AlertRow,
@@ -20,6 +20,24 @@ const user = ref<SessionUser | null>(null);
 const loginUser = ref('operator');
 const loginPass = ref('');
 const loginErr = ref('');
+const loginUserInput = ref<HTMLInputElement | null>(null);
+const loginPassInput = ref<HTMLInputElement | null>(null);
+
+async function focusLoginField() {
+  await nextTick();
+  if (user.value) return;
+  if (loginUser.value.trim().length > 0) {
+    loginPassInput.value?.focus();
+  } else {
+    loginUserInput.value?.focus();
+  }
+}
+
+watch(user, (val) => {
+  if (!val) {
+    void focusLoginField();
+  }
+});
 
 const activeTab = ref<'P01' | 'P02' | 'P03' | 'P04'>('P01');
 const overview = ref<OverviewPayload | null>(null);
@@ -116,6 +134,7 @@ async function handleLogin() {
     connectWs();
   } catch (err) {
     loginErr.value = (err as Error).message;
+    void focusLoginField();
   }
 }
 
@@ -147,6 +166,7 @@ function envBadgeClass(env: string) {
 }
 
 onMounted(async () => {
+  void focusLoginField();
   try {
     const s = await api.getSession();
     setCsrfToken(s.csrf_token);
@@ -154,7 +174,8 @@ onMounted(async () => {
     await refreshAll();
     connectWs();
   } catch {
-    // 尚未登入
+    // 尚未登入，將鍵盤焦點依帳號是否有值導向帳號或密碼欄
+    void focusLoginField();
   }
   pollTimer = window.setInterval(() => {
     if (user.value) refreshAll();
@@ -179,17 +200,17 @@ onUnmounted(() => {
     <div class="card" style="max-width:420px;width:100%;padding:24px">
       <h2 style="margin:0 0 6px">永豐期權帳務與自動平倉系統</h2>
       <p style="margin:0 0 16px;color:var(--muted);font-size:13px">
-        Shioaji Guard v1.0 ｜ 僅限授權操作者或唯讀檢視者登入
+        Shioaji Guard v2.0 ｜ 僅限授權操作者或唯讀檢視者登入
       </p>
       <div v-if="loginErr" class="banner banner-danger">{{ loginErr }}</div>
       <form @submit.prevent="handleLogin" style="display:flex;flex-direction:column;gap:12px">
         <div>
           <label style="display:block;font-size:12px;color:var(--muted)">帳號</label>
-          <input v-model="loginUser" class="input" style="width:100%" required />
+          <input ref="loginUserInput" v-model="loginUser" class="input" style="width:100%" autocomplete="username" required />
         </div>
         <div>
           <label style="display:block;font-size:12px;color:var(--muted)">密碼</label>
-          <input v-model="loginPass" type="password" class="input" style="width:100%" required />
+          <input ref="loginPassInput" v-model="loginPass" type="password" class="input" style="width:100%" autocomplete="current-password" required />
         </div>
         <button type="submit" class="btn btn-primary">登入儀表板</button>
       </form>
@@ -271,6 +292,7 @@ onUnmounted(() => {
         :spreads="spreads"
         :user="user"
         :ws-offline="wsOffline"
+        :current-session="overview?.calendar.session_kind === 'NIGHT' ? 'NIGHT' : 'DAY'"
         @refresh="refreshAll"
         @notify="showToast"
       />

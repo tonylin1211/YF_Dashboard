@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { PositionsPayload, SessionUser, SpreadsPayload } from '../types';
+import type { PositionRow, PositionsPayload, RulePreview, SessionUser, SpreadsPayload } from '../types';
 import { api } from '../api';
 
 const props = defineProps<{
@@ -8,6 +8,7 @@ const props = defineProps<{
   spreads: SpreadsPayload;
   user: SessionUser;
   wsOffline: boolean;
+  currentSession?: 'DAY' | 'NIGHT';
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +34,115 @@ const spEntryLong = ref('');
 
 const shortPositions = computed(() => props.positions.items.filter((p) => p.side === 'SHORT'));
 const longPositions = computed(() => props.positions.items.filter((p) => p.side === 'LONG'));
+const futuresPositions = computed(() => props.positions.items.filter((p) => Boolean(p.is_futures)));
+
+// 期貨移動停損／移動停利設定與預覽彈窗狀態
+const futModalPos = ref<PositionRow | null>(null);
+const futAutoClassify = ref(true);
+const futBusy = ref(false);
+const futPreview = ref<RulePreview | null>(null);
+const futForm = ref({
+  id: '',
+  session: 'DAY' as 'DAY' | 'NIGHT',
+  stop_loss: '40',
+  take_profit: '',
+  breakeven_activate_pts: '30',
+  breakeven_offset_pts: '2',
+  trailing_activate_pts: '0',
+  trailing_drawback_pts: '20',
+  quantity_mode: 'ALL' as 'ALL' | 'FIXED',
+  quantity: 1,
+  confirm_events: 2,
+  confirm_window_ms: 5000,
+});
+
+function openFuturesTrailingModal(p: PositionRow) {
+  futModalPos.value = p;
+  futPreview.value = null;
+  futAutoClassify.value = p.classification === 'UNCLASSIFIED';
+  const cleanKey = p.contract_key.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const existingRuleId = p.armed_activation?.rule_id;
+  futForm.value = {
+    id: existingRuleId || `fut_trail_${cleanKey}_${p.side.toLowerCase()}`,
+    session: props.currentSession === 'NIGHT' ? 'NIGHT' : 'DAY',
+    stop_loss: p.trailing?.stop_loss ?? '40',
+    take_profit: p.trailing?.take_profit ?? '',
+    breakeven_activate_pts: p.trailing?.breakeven_activate_pts ?? '30',
+    breakeven_offset_pts: p.trailing?.breakeven_offset_pts ?? '2',
+    trailing_activate_pts: p.trailing?.trailing_activate_pts ?? '0',
+    trailing_drawback_pts: p.trailing?.trailing_drawback_pts ?? '20',
+    quantity_mode: 'ALL',
+    quantity: p.qty,
+    confirm_events: 2,
+    confirm_window_ms: 5000,
+  };
+}
+
+function closeFuturesTrailingModal() {
+  futModalPos.value = null;
+  futPreview.value = null;
+}
+
+async function saveAndPreviewFuturesTrailing() {
+  const p = futModalPos.value;
+  if (!p) return;
+  futBusy.value = true;
+  try {
+    if (p.classification === 'UNCLASSIFIED' && futAutoClassify.value) {
+      await api.classifyPosition(p.position_key, 'INDEPENDENT');
+    }
+    const payload = {
+      id: futForm.value.id.trim(),
+      contract_key: p.contract_key,
+      side: p.side,
+      classification: 'INDEPENDENT',
+      session: futForm.value.session,
+      metric: 'POINTS',
+      stop_loss: futForm.value.stop_loss.trim() || null,
+      take_profit: futForm.value.take_profit.trim() || null,
+      breakeven_activate_pts: futForm.value.breakeven_activate_pts.trim() || null,
+      breakeven_offset_pts: futForm.value.breakeven_offset_pts.trim() || null,
+      trailing_activate_pts: futForm.value.trailing_activate_pts.trim() || null,
+      trailing_drawback_pts: futForm.value.trailing_drawback_pts.trim() || null,
+      quantity_mode: futForm.value.quantity_mode,
+      quantity: futForm.value.quantity_mode === 'ALL' ? null : Number(futForm.value.quantity || 1),
+      confirm_events: Number(futForm.value.confirm_events || 2),
+      confirm_window_ms: Number(futForm.value.confirm_window_ms || 5000),
+      enabled: false,
+    };
+    const saved = (await api.createRule(payload)) as { rule_id: string; version: number };
+    futPreview.value = await api.previewRule(saved.rule_id, saved.version, p.position_key);
+    emit('refresh');
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  } finally {
+    futBusy.value = false;
+  }
+}
+
+async function confirmArmFuturesTrailing() {
+  if (!futPreview.value || !futPreview.value.preview_token) return;
+  futBusy.value = true;
+  try {
+    // 若該期貨部位原本已有舊授權，先停用舊授權再套用新版
+    if (futModalPos.value?.armed_activation) {
+      await api.disableRule(futModalPos.value.armed_activation.rule_id, 'REPLACED_BY_NEW_FUTURES_TRAILING');
+    }
+    await api.armRule(futPreview.value.rule_id, futPreview.value.rule_version, futPreview.value.preview_token);
+    emit(
+      'notify',
+      futPreview.value.observe_mode
+        ? `已啟用期貨移動停損停利模擬監控 ${futPreview.value.rule_id}（OBSERVE_ARMED 零實單 + Telegram）`
+        : `已啟用期貨移動停損停利規則 ${futPreview.value.rule_id} v${futPreview.value.rule_version}`,
+    );
+    closeFuturesTrailingModal();
+    emit('refresh');
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  } finally {
+    futBusy.value = false;
+  }
+}
 
 async function quickBindCandidate(cand: SpreadsPayload['candidates']['suggestions'][number]) {
   try {
@@ -208,7 +318,10 @@ async function handleCreateGroup() {
                 />
               </td>
               <td>
-                <div class="mono" style="font-weight:700">{{ p.contract_key }}</div>
+                <div class="mono" style="font-weight:700;display:flex;align-items:center;gap:6px">
+                  <span>{{ p.contract_key }}</span>
+                  <span v-if="p.is_futures" class="badge badge-sim">期貨</span>
+                </div>
                 <div style="font-size:11px;color:var(--muted)">epoch {{ p.epoch }} · rev {{ p.revision }}</div>
               </td>
               <td>
@@ -248,12 +361,30 @@ async function handleCreateGroup() {
               </td>
               <td>
                 <template v-if="p.armed_activation">
-                  <span class="badge badge-ok">ARMED: {{ p.armed_activation.rule_id }} v{{ p.armed_activation.version }}</span>
+                  <span
+                    class="badge"
+                    :class="p.armed_activation.state === 'OBSERVE_ARMED' ? 'badge-observe' : 'badge-ok'"
+                  >
+                    {{ p.armed_activation.state || 'ARMED' }}: {{ p.armed_activation.rule_id }} v{{ p.armed_activation.version }}
+                  </span>
+                  <div v-if="p.trailing?.enabled" class="mono" style="font-size:11px;margin-top:4px;color:#93c5fd">
+                    HWM: {{ p.trailing.hwm_profit_pts ?? '—' }}點 ｜動態線: {{ p.trailing.dynamic_trigger_price ?? '待啟動' }}
+                    <span v-if="p.trailing.breakeven_armed" class="badge badge-ok" style="margin-left:4px">保本</span>
+                    <span v-if="p.trailing.trailing_armed" class="badge badge-ok" style="margin-left:4px">移動中</span>
+                  </div>
                 </template>
                 <span v-else style="color:var(--muted)">未啟用</span>
               </td>
               <td v-if="user.role === 'OPERATOR'">
-                <div style="display:flex;gap:6px">
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button
+                    v-if="p.is_futures && p.classification !== 'GROUPED'"
+                    class="btn btn-sm btn-ok"
+                    :disabled="wsOffline"
+                    @click="openFuturesTrailingModal(p)"
+                  >
+                    {{ p.trailing?.enabled ? '調整移動停損/停利' : '移動停損/停利' }}
+                  </button>
                   <button
                     v-if="p.classification === 'UNCLASSIFIED'"
                     class="btn btn-sm btn-primary"
@@ -282,6 +413,182 @@ async function handleCreateGroup() {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- 期貨部位移動停損／移動停利即時監控卡片區 -->
+    <div class="card" style="border-color:#10b981">
+      <div class="card-title" style="color:#6ee7b7">
+        期貨部位移動停損／移動停利監控（TXF / MXF / TMF · HWM 硬持久化 · 僅以合法五檔對手價觸發）
+      </div>
+      <div v-if="futuresPositions.length === 0" style="color:var(--muted);font-size:13px">
+        目前尚無持倉中之期貨部位；開倉期貨後將自動於此與上方部位列提供「移動停損／停利」即時設定與 HWM 追蹤。
+      </div>
+      <div v-else class="grid-cards">
+        <div
+          v-for="fp in futuresPositions"
+          :key="'fut-' + fp.position_key"
+          class="card"
+          style="background:var(--surface-2);margin:0"
+        >
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <strong class="mono">{{ fp.contract_key }} ({{ fp.side }} × {{ fp.qty }}口)</strong>
+            <span
+              v-if="fp.armed_activation"
+              class="badge"
+              :class="fp.armed_activation.state === 'OBSERVE_ARMED' ? 'badge-observe' : 'badge-ok'"
+            >
+              {{ fp.armed_activation.state || 'ARMED' }}
+            </span>
+            <span v-else class="badge badge-muted">未設移動停損停利</span>
+          </div>
+          <div class="mono" style="font-size:12px">
+            <div>成本: <strong>{{ fp.avg_price }}</strong> ｜對手評估價: <strong>{{ fp.eval_price ?? '—' }}</strong></div>
+            <div>
+              估計毛損益:
+              <strong :class="fp.system_gross_pnl_twd && Number(fp.system_gross_pnl_twd) >= 0 ? 'pos-num' : 'neg-num'">
+                {{ fp.system_gross_pnl_twd ?? '缺報價' }} TWD
+              </strong>
+            </div>
+            <template v-if="fp.trailing?.enabled">
+              <div style="margin-top:4px">
+                HWM 最高獲利: <strong>{{ fp.trailing.hwm_profit_pts ?? '—' }}</strong> 點
+                (最佳價 {{ fp.trailing.hwm_eval_price ?? '—' }})
+              </div>
+              <div>
+                即時動態觸發價: <strong style="color:#fbbf24">{{ fp.trailing.dynamic_trigger_price ?? '待達啟動門檻' }}</strong>
+              </div>
+              <div style="color:var(--muted);font-size:11px;margin-top:2px">
+                硬停損: {{ fp.trailing.stop_loss ?? '—' }}點 ｜封頂停利: {{ fp.trailing.take_profit ?? '—' }}點 ｜保本: {{ fp.trailing.breakeven_activate_pts ?? '—' }}點(+{{ fp.trailing.breakeven_offset_pts ?? '0' }}) ｜移動: {{ fp.trailing.trailing_activate_pts ?? '0' }}點啟動 / 回吐 {{ fp.trailing.trailing_drawback_pts ?? '—' }}點
+              </div>
+              <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                <span v-if="fp.trailing.breakeven_armed" class="badge badge-ok">移動保本已啟動</span>
+                <span v-if="fp.trailing.trailing_armed" class="badge badge-ok">移動停損/停利追蹤中</span>
+              </div>
+            </template>
+          </div>
+          <div v-if="user.role === 'OPERATOR' && fp.classification !== 'GROUPED'" style="margin-top:8px;display:flex;gap:6px">
+            <button class="btn btn-sm btn-ok" :disabled="wsOffline" @click="openFuturesTrailingModal(fp)">
+              {{ fp.trailing?.enabled ? '調整參數' : '設定移動停損/停利' }}
+            </button>
+            <button v-if="fp.armed_activation" class="btn btn-sm btn-danger" @click="disableRule(fp.armed_activation.rule_id)">
+              停用
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 期貨移動停損／停利設定與預覽確認彈窗 -->
+    <div v-if="futModalPos" class="modal-backdrop" @click.self="closeFuturesTrailingModal">
+      <div class="modal-box">
+        <h3 style="margin-top:0">
+          期貨移動停損／停利設定：{{ futModalPos.contract_key }} ({{ futModalPos.side }} × {{ futModalPos.qty }}口)
+        </h3>
+        <div class="mono" style="font-size:12px;color:var(--muted);margin-bottom:10px">
+          平均成本: <strong>{{ futModalPos.avg_price }}</strong> ｜對手評估價: <strong>{{ futModalPos.eval_price ?? '—' }}</strong> ｜分類: <strong>{{ futModalPos.classification }}</strong>
+        </div>
+
+        <form v-if="!futPreview" @submit.prevent="saveAndPreviewFuturesTrailing" class="form-grid">
+          <div>
+            <label style="font-size:12px;color:var(--muted)">規則 ID</label>
+            <input v-model="futForm.id" class="input mono" style="width:100%" required />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">盤別</label>
+            <select v-model="futForm.session" class="input" style="width:100%">
+              <option value="DAY">DAY 日盤</option>
+              <option value="NIGHT">NIGHT 夜盤</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">固定硬停損 (點數，選填)</label>
+            <input v-model="futForm.stop_loss" class="input mono" style="width:100%" placeholder="如 40" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">固定封頂停利 (點數，選填)</label>
+            <input v-model="futForm.take_profit" class="input mono" style="width:100%" placeholder="留空不設上限" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">移動保本啟動 (獲利點數，選填)</label>
+            <input v-model="futForm.breakeven_activate_pts" class="input mono" style="width:100%" placeholder="如 30" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">保本緩衝點數 (覆蓋費稅)</label>
+            <input v-model="futForm.breakeven_offset_pts" class="input mono" style="width:100%" placeholder="如 2" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">移動停損/停利啟動 (0=立即移動停損)</label>
+            <input v-model="futForm.trailing_activate_pts" class="input mono" style="width:100%" placeholder="0 或如 50" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">高水位回吐點數 (Drawback)</label>
+            <input v-model="futForm.trailing_drawback_pts" class="input mono" style="width:100%" placeholder="如 20" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">口數模式</label>
+            <select v-model="futForm.quantity_mode" class="input" style="width:100%">
+              <option value="ALL">ALL 全部可平量</option>
+              <option value="FIXED">FIXED 固定口數</option>
+            </select>
+          </div>
+          <div v-if="futForm.quantity_mode === 'FIXED'">
+            <label style="font-size:12px;color:var(--muted)">固定口數</label>
+            <input v-model.number="futForm.quantity" type="number" min="1" class="input mono" style="width:100%" />
+          </div>
+          <div>
+            <label style="font-size:12px;color:var(--muted)">連續確認筆數 (防抖)</label>
+            <input v-model.number="futForm.confirm_events" type="number" min="1" max="20" class="input mono" style="width:100%" />
+          </div>
+          <div v-if="futModalPos.classification === 'UNCLASSIFIED'" style="grid-column:1 / -1">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+              <input type="checkbox" v-model="futAutoClassify" />
+              送出預覽前先將此期貨部位分類為 <strong>INDEPENDENT</strong>（允許獨立監控／自動平倉）
+            </label>
+          </div>
+          <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;gap:10px;margin-top:8px">
+            <button type="button" class="btn" @click="closeFuturesTrailingModal">取消</button>
+            <button type="submit" class="btn btn-primary" :disabled="futBusy || wsOffline">
+              儲存並預覽試算
+            </button>
+          </div>
+        </form>
+
+        <!-- 預覽確認畫面 -->
+        <div v-else>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px" class="mono">
+            <div>平均成本: <strong>{{ futPreview.avg_cost }}</strong></div>
+            <div>對手評估價: <strong>{{ futPreview.eval_price ?? '缺報價' }}</strong></div>
+            <div>固定硬停損價: <strong>{{ futPreview.stop_loss_trigger_price ?? '—' }}</strong></div>
+            <div>固定封頂停利價: <strong>{{ futPreview.take_profit_trigger_price ?? '—' }}</strong></div>
+            <div>移動保本啟動價: <strong>{{ futPreview.breakeven_activate_price ?? '—' }}</strong></div>
+            <div>移動停損/停利啟動價: <strong>{{ futPreview.trailing_activate_price ?? '—' }}</strong></div>
+            <div>初始動態觸發價: <strong style="color:#fbbf24">{{ futPreview.initial_trailing_stop_price ?? '達啟動線後生成' }}</strong></div>
+            <div>預估保護限價 (IOC): <strong>{{ futPreview.estimated_limit_price ?? '—' }}</strong></div>
+            <div>當下毛損益: <strong>{{ futPreview.current_gross_twd ?? '—' }} TWD</strong></div>
+            <div>預計口數 / 可平量: <strong>{{ futPreview.order_qty }} / {{ futPreview.closeable_qty }}</strong></div>
+          </div>
+
+          <div v-if="futPreview.warnings && futPreview.warnings.length > 0" class="banner banner-warn" style="margin-top:10px">
+            <div v-for="(w, i) in futPreview.warnings" :key="i">⚠ {{ w }}</div>
+          </div>
+          <div v-if="futPreview.blocking_reasons.length > 0" class="banner banner-danger" style="margin-top:10px">
+            <div v-for="(b, i) in futPreview.blocking_reasons" :key="i">✕ {{ b }}</div>
+          </div>
+          <div class="disclaimer-box" style="margin-top:10px">{{ futPreview.disclaimer }}</div>
+
+          <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px">
+            <button class="btn" @click="futPreview = null">返回修改</button>
+            <button class="btn" @click="closeFuturesTrailingModal">關閉</button>
+            <button
+              class="btn btn-ok"
+              :disabled="!futPreview.can_arm || !futPreview.preview_token || futBusy || wsOffline"
+              @click="confirmArmFuturesTrailing"
+            >
+              {{ futPreview.observe_mode ? '確認啟用模擬監控 (OBSERVE)' : '確認啟用 (30 秒一次性憑證)' }}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 

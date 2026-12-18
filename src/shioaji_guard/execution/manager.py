@@ -46,6 +46,7 @@ from shioaji_guard.db.models import (
     CloseIntentRow,
     FillRow,
     PreviewTokenRow,
+    RuleTrailingStateRow,
     RuleVersionRow,
     RuntimeStateRow,
 )
@@ -69,11 +70,13 @@ from shioaji_guard.domain.models import (
     BrokerOrderInfo,
     ClosePreview,
     EvaluationBasis,
+    EvaluationOutcome,
     FillEvent,
     InstrumentSpec,
     OrderDispatchRequest,
     PositionItem,
     RuleSpec,
+    RuleTrailingSnapshot,
 )
 from shioaji_guard.portfolio.calendar import ExchangeCalendar
 from shioaji_guard.portfolio.tracker import PortfolioTracker
@@ -378,6 +381,10 @@ class ExecutionGate:
             max_quote_age_ms=self.cfg.execution.max_quote_age_ms,
             max_order_qty=self.cfg.execution.max_order_qty,
             enabled_candidate=bool(d.get("enabled", False)),
+            breakeven_activate_pts=Decimal(d["breakeven_activate_pts"]) if d.get("breakeven_activate_pts") is not None else None,
+            breakeven_offset_pts=Decimal(d["breakeven_offset_pts"]) if d.get("breakeven_offset_pts") is not None else None,
+            trailing_activate_pts=Decimal(d["trailing_activate_pts"]) if d.get("trailing_activate_pts") is not None else None,
+            trailing_drawback_pts=Decimal(d["trailing_drawback_pts"]) if d.get("trailing_drawback_pts") is not None else None,
         )
 
     def compute_closeable_qty(
@@ -390,7 +397,16 @@ class ExecutionGate:
         `closeable = max(0, 券商確認口數 - 外部有效平倉剩餘量 - 本系統尚未反映於庫存的保留量)`
         回傳 `(closeable_qty, external_open_qty, system_reserved_qty)`。
         """
-        orders = broker_orders if broker_orders is not None else self.adapter.fetch_orders()
+        if broker_orders is not None:
+            orders = broker_orders
+        else:
+            try:
+                orders = self.adapter.fetch_orders()
+            except Exception:
+                if self.cfg.environment == EnvironmentMode.OBSERVE:
+                    orders = []
+                else:
+                    raise
         close_action = "Sell" if position.side == Side.LONG else "Buy"
         ext_rem = 0
         for o in orders:
@@ -459,9 +475,15 @@ class ExecutionGate:
         closeable, ext_rem, sys_res = self.compute_closeable_qty(pos)
         planned_qty = pos.qty if rule.quantity_mode == QuantityMode.ALL else (rule.quantity or 0)
 
+        is_futures = inst.right is None
+        is_observe_trailing = self.cfg.environment == EnvironmentMode.OBSERVE and is_futures and rule.has_trailing
+
         blocks: list[str] = []
-        if self.cfg.environment == EnvironmentMode.OBSERVE:
+        warnings: list[str] = []
+        if self.cfg.environment == EnvironmentMode.OBSERVE and not is_observe_trailing:
             blocks.append("OBSERVE_READONLY_MODE")
+        if rule.has_trailing and not is_futures:
+            blocks.append("TRAILING_ONLY_FOR_FUTURES")
         if pos.classification == Classification.UNCLASSIFIED:
             blocks.append("POSITION_UNCLASSIFIED")
         if pos.classification == Classification.GROUPED or rule.classification == Classification.GROUPED:
@@ -487,6 +509,29 @@ class ExecutionGate:
         if self.tracker.has_opposite_side_position(pos.contract_key, pos.side):
             blocks.append("OPPOSITE_SIDE_POSITION_EXISTS")
 
+        # 移動停損／停利預覽反推價與防洗盤警示
+        d_sign = Decimal("1") if pos.side == Side.LONG else Decimal("-1")
+        be_act_px = (
+            pos.avg_price + d_sign * rule.breakeven_activate_pts
+            if rule.breakeven_activate_pts is not None
+            else None
+        )
+        tr_act_pts = rule.trailing_activate_pts if rule.trailing_activate_pts is not None else Decimal("0")
+        tr_act_px = (
+            pos.avg_price + d_sign * tr_act_pts
+            if rule.trailing_drawback_pts is not None
+            else None
+        )
+        init_tr_stop_px = outcome.dynamic_trigger_price
+        if (
+            rule.trailing_drawback_pts is not None
+            and outcome.spread_ticks is not None
+            and rule.trailing_drawback_pts <= Decimal(outcome.spread_ticks * 2)
+        ):
+            warnings.append(
+                f"回吐點數 {rule.trailing_drawback_pts} <= 2 倍當前點差 ({outcome.spread_ticks} ticks)，盤中容易被點差洗盤出場"
+            )
+
         already_triggered = outcome.hit is not None
         if already_triggered:
             blocks.append(f"ALREADY_TRIGGERED_AT_PREVIEW:{outcome.hit}")
@@ -495,6 +540,8 @@ class ExecutionGate:
         lim_tp = None
         if sl_px is not None:
             lim_sl, _ = compute_limit_price(sl_px, pos.side, self.cfg.execution.max_slippage_ticks, inst)
+        elif init_tr_stop_px is not None:
+            lim_sl, _ = compute_limit_price(init_tr_stop_px, pos.side, self.cfg.execution.max_slippage_ticks, inst)
         if tp_px is not None:
             lim_tp, _ = compute_limit_price(tp_px, pos.side, self.cfg.execution.max_slippage_ticks, inst)
 
@@ -541,6 +588,11 @@ class ExecutionGate:
             preview_token=token_str,
             token_expires_at=token_exp,
             auth_expires_at=auth_exp,
+            breakeven_activate_price=be_act_px,
+            trailing_activate_price=tr_act_px,
+            initial_trailing_stop_price=init_tr_stop_px,
+            observe_mode=is_observe_trailing,
+            warnings=tuple(warnings),
         )
 
     def arm_rule(
@@ -553,10 +605,13 @@ class ExecutionGate:
         actor: str,
     ) -> ActivationRow:
         """
-        消耗一次性 `preview_token` 並將規則設為 `ARMED`（驗收 T10 / T18）。
+        消耗一次性 `preview_token` 並將規則設為 `ARMED`（或期貨移動規則在 OBSERVE 模式設為 `OBSERVE_ARMED` 零實單模擬監控）。
         """
-        if self.cfg.environment == EnvironmentMode.OBSERVE:
-            raise PermissionError("OBSERVE 唯讀模式禁止啟用自動平倉規則")
+        with self.repo.session() as sess:
+            r_row = sess.get(RuleVersionRow, (rule_id, version))
+            if r_row is None:
+                raise KeyError(f"找不到規則 {rule_id} v{version}")
+        rule = self.rule_spec_from_row(r_row)
 
         now_utc = self.clock.now_utc()
         now_us = to_utc_us(now_utc)
@@ -565,10 +620,6 @@ class ExecutionGate:
         with self.repo.begin_immediate() as sess:
             rt = sess.get(RuntimeStateRow, 1)
             assert rt is not None
-            if rt.halted:
-                raise PermissionError("系統處於停單狀態 (halted)，請先完成時段授權")
-            if rt.session_auth_until_us is None or rt.session_auth_until_us <= now_us:
-                raise PermissionError("本次交易時段授權已到期或未啟用")
 
             tok = sess.get(PreviewTokenRow, preview_token)
             if tok is None or tok.consumed or tok.expires_at_us < now_us:
@@ -582,7 +633,33 @@ class ExecutionGate:
             if pos.classification != Classification.INDEPENDENT:
                 raise PermissionError(f"部位分類為 {pos.classification.value}，僅允許 INDEPENDENT 部位啟用自動平倉")
 
-            # 檢查該部位是否已有開啟中或未結意圖
+            inst = self._instruments[pos.contract_key]
+            is_futures = inst.right is None
+            is_observe_trailing = self.cfg.environment == EnvironmentMode.OBSERVE and is_futures and rule.has_trailing
+
+            if self.cfg.environment == EnvironmentMode.OBSERVE and not is_observe_trailing:
+                raise PermissionError("OBSERVE 唯讀模式禁止啟用自動平倉規則")
+            if rule.has_trailing and not is_futures:
+                raise PermissionError("單腳移動停損停利目前僅支援期貨商品（選擇權價差請使用 v2.0 垂直價差模組）")
+
+            if not is_observe_trailing:
+                if rt.halted:
+                    raise PermissionError("系統處於停單狀態 (halted)，請先完成時段授權")
+                if rt.session_auth_until_us is None or rt.session_auth_until_us <= now_us:
+                    raise PermissionError("本次交易時段授權已到期或未啟用")
+
+            # 檢查該部位是否已有開啟中授權或未結意圖
+            existing_act = sess.scalars(
+                select(ActivationRow).where(
+                    ActivationRow.position_key == pos.position_key,
+                    ActivationRow.state.in_(
+                        (RuleState.ARMED.value, RuleState.OBSERVE_ARMED.value, RuleState.TRIGGERED.value)
+                    ),
+                )
+            ).first()
+            if existing_act is not None:
+                raise ValueError(f"部位已有有效授權 {existing_act.rule_id} ({existing_act.state})，請先停用舊規則")
+
             in_flight = sess.scalars(
                 select(CloseIntentRow).where(
                     CloseIntentRow.position_key == pos.position_key,
@@ -595,14 +672,18 @@ class ExecutionGate:
             # 消耗一次性 token
             tok.consumed = True
 
-            # 授權截止取三者最早：使用者指定時間、時段授權截止、契約到期緩衝前
-            inst = self._instruments[pos.contract_key]
+            # 授權截止取最早：使用者指定時間、時段授權截止（非 OBSERVE）、契約到期緩衝前
             cutoff_ts = ensure_utc(inst.expiry_ts) - timedelta(seconds=self.cfg.execution.expiry_cutoff_buffer_s)
-            sess_auth_dt = from_utc_us(rt.session_auth_until_us)
-            effective_exp = min(exp_u, sess_auth_dt, cutoff_ts)
+            if is_observe_trailing:
+                effective_exp = min(exp_u, cutoff_ts)
+            else:
+                assert rt.session_auth_until_us is not None
+                sess_auth_dt = from_utc_us(rt.session_auth_until_us)
+                effective_exp = min(exp_u, sess_auth_dt, cutoff_ts)
             if effective_exp <= now_utc:
                 raise ValueError("有效授權截止時間已過（契約接近結算或時段結束）")
 
+            target_state = RuleState.OBSERVE_ARMED.value if is_observe_trailing else RuleState.ARMED.value
             act = ActivationRow(
                 activation_id=f"act-{uuid.uuid4().hex[:12]}",
                 rule_id=rule_id,
@@ -621,25 +702,114 @@ class ExecutionGate:
                     }
                 ),
                 expires_at_us=to_utc_us(effective_exp),
-                state=RuleState.ARMED.value,
+                state=target_state,
                 actor=actor,
                 created_at_us=now_us,
                 updated_at_us=now_us,
-                state_reason="ARMED_BY_OPERATOR",
+                state_reason="OBSERVE_MONITOR_ARMED" if is_observe_trailing else "ARMED_BY_OPERATOR",
             )
             sess.add(act)
+
+            if rule.has_trailing:
+                sess.add(
+                    RuleTrailingStateRow(
+                        activation_id=act.activation_id,
+                        position_key=pos.position_key,
+                        hwm_profit_pts=None,
+                        hwm_eval_price=None,
+                        breakeven_armed=False,
+                        breakeven_armed_at_us=None,
+                        trailing_armed=False,
+                        trailing_armed_at_us=None,
+                        last_valid_eval_us=None,
+                        updated_at_us=now_us,
+                    )
+                )
+
             self.repo.append_audit(
                 event_id=f"ev-{uuid.uuid4().hex[:12]}",
                 trace_id=f"arm-{act.activation_id}",
-                event_type="RULE_ARMED",
+                event_type="RULE_OBSERVE_ARMED" if is_observe_trailing else "RULE_ARMED",
                 trading_day=taipei_date(now_utc).isoformat(),
                 actor=actor,
                 contract_key=pos.contract_key,
-                before_after={"activation_id": act.activation_id, "rule_id": rule_id, "version": version},
-                reason=f"啟用自動平倉規則至 {effective_exp.isoformat()}",
+                before_after={"activation_id": act.activation_id, "rule_id": rule_id, "version": version, "state": target_state},
+                reason=f"啟用{'期貨模擬移動監控' if is_observe_trailing else '自動平倉'}規則至 {effective_exp.isoformat()}",
                 sess=sess,
             )
             return act
+
+    def record_observe_trigger(
+        self,
+        *,
+        activation_id: str,
+        hit_side: str,
+        trigger_quote: BookQuote,
+        outcome: EvaluationOutcome,
+    ) -> dict[str, Any] | None:
+        """
+        OBSERVE 模式期貨移動停損停利模擬觸發（嚴格零實單）：
+        將授權標記 CONSUMED (OBSERVE_ONLY:<hit>)、寫入稽核並推播 Telegram 告警。
+        """
+        now_utc = self.clock.now_utc()
+        now_us = to_utc_us(now_utc)
+        td = taipei_date(now_utc).isoformat()
+        trace_id = f"obsfut-{uuid.uuid4().hex[:10]}"
+
+        with self.repo.begin_immediate() as sess:
+            act = sess.get(ActivationRow, activation_id)
+            if act is None or act.state != RuleState.OBSERVE_ARMED.value:
+                return None
+            act.state = RuleState.CONSUMED.value
+            act.state_reason = f"OBSERVE_ONLY:{hit_side}"
+            act.updated_at_us = now_us
+            basis_d = json.loads(act.basis_json)
+            ck = str(basis_d.get("contract_key", ""))
+            side_s = str(basis_d.get("side", ""))
+            avg_s = str(basis_d.get("avg", ""))
+            hwm_s = str(outcome.next_trailing.hwm_profit_pts) if outcome.next_trailing else "—"
+            dyn_s = str(outcome.dynamic_trigger_price) if outcome.dynamic_trigger_price is not None else "—"
+            self.repo.append_audit(
+                event_id=f"ev-{uuid.uuid4().hex[:12]}",
+                trace_id=trace_id,
+                event_type="FUTURES_OBSERVE_TRIGGERED",
+                trading_day=td,
+                actor="system",
+                contract_key=ck,
+                before_after={
+                    "activation_id": activation_id,
+                    "rule_id": act.rule_id,
+                    "hit_reason": hit_side,
+                    "eval_price": str(outcome.eval_price),
+                    "points_g": str(outcome.points_g),
+                    "gross_twd": str(outcome.gross_twd),
+                    "hwm_profit_pts": hwm_s,
+                    "dynamic_trigger_price": dyn_s,
+                    "quote_id": trigger_quote.quote_id,
+                },
+                reason=f"OBSERVE 期貨模擬觸發 {hit_side}（零實單）",
+                sess=sess,
+            )
+
+        msg = (
+            f"[OBSERVE 模擬觸發，未送實單] 期貨 {ck} ({side_s}) 命中 {hit_side}｜"
+            f"成本={avg_s}、對手評估價={outcome.eval_price}、損益={outcome.points_g}點 ({outcome.gross_twd} TWD)、"
+            f"HWM={hwm_s}點、動態觸發線={dyn_s}"
+        )
+        self.alerts.raise_alert(
+            severity=AlertSeverity.HIGH,
+            code=f"FUTURES_OBSERVE_{hit_side}",
+            contract_key=ck,
+            trace_id=trace_id,
+            message=msg,
+            deduplicate=False,
+        )
+        return {
+            "activation_id": activation_id,
+            "action": "OBSERVE_ONLY",
+            "hit": hit_side,
+            "trace_id": trace_id,
+        }
 
     def disable_rule_activations(self, rule_id: str, actor: str, reason: str) -> int:
         now_us = to_utc_us(self.clock.now_utc())
@@ -649,7 +819,7 @@ class ExecutionGate:
             rows = sess.scalars(
                 select(ActivationRow).where(
                     ActivationRow.rule_id == rule_id,
-                    ActivationRow.state == RuleState.ARMED.value,
+                    ActivationRow.state.in_((RuleState.ARMED.value, RuleState.OBSERVE_ARMED.value)),
                 )
             ).all()
             for r in rows:
@@ -670,7 +840,7 @@ class ExecutionGate:
         return count
 
     def invalidate_activations_for_positions(self, position_keys: tuple[str, ...], reason: str) -> int:
-        """部位異動／歸零／外部變動時立即使對應 ARMED 授權失效（T03 / T11）。"""
+        """部位異動／歸零／外部變動時立即使對應 ARMED / OBSERVE_ARMED 授權失效（T03 / T11）。"""
         if not position_keys:
             return 0
         now_us = to_utc_us(self.clock.now_utc())
@@ -680,7 +850,7 @@ class ExecutionGate:
             rows = sess.scalars(
                 select(ActivationRow).where(
                     ActivationRow.position_key.in_(position_keys),
-                    ActivationRow.state == RuleState.ARMED.value,
+                    ActivationRow.state.in_((RuleState.ARMED.value, RuleState.OBSERVE_ARMED.value)),
                 )
             ).all()
             for r in rows:
@@ -855,6 +1025,18 @@ class ExecutionGate:
                 epoch=fresh_pos.epoch,
                 revision=fresh_pos.revision,
             )
+            tr_snap: RuleTrailingSnapshot | None = None
+            if rule.has_trailing:
+                with self.repo.session() as sess:
+                    tr_db = sess.get(RuleTrailingStateRow, activation_id)
+                    if tr_db is not None:
+                        tr_snap = RuleTrailingSnapshot(
+                            hwm_profit_pts=Decimal(tr_db.hwm_profit_pts) if tr_db.hwm_profit_pts is not None else None,
+                            hwm_eval_price=Decimal(tr_db.hwm_eval_price) if tr_db.hwm_eval_price is not None else None,
+                            breakeven_armed=bool(tr_db.breakeven_armed),
+                            trailing_armed=bool(tr_db.trailing_armed),
+                        )
+
             re_eval = evaluate_rule(
                 rule,
                 basis,
@@ -862,6 +1044,7 @@ class ExecutionGate:
                 now_utc=now_utc,
                 instrument=inst,
                 now_mono_ms=self.clock.monotonic_ms(),
+                trailing=tr_snap,
             )
             if not re_eval.valid_quote or re_eval.hit != hit_side or re_eval.eval_price is None:
                 self._block_activation(activation_id, "PRICE_LEFT_TRIGGER_CONDITION", trace_id)

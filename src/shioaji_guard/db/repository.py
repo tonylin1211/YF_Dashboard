@@ -349,7 +349,7 @@ class GuardRepository:
             )
             cur.execute(
                 "UPDATE activation SET state = ?, state_reason = 'DISABLED_ON_RESTORE' "
-                "WHERE state IN ('ARMED', 'TRIGGERED')",
+                "WHERE state IN ('ARMED', 'OBSERVE_ARMED', 'TRIGGERED')",
                 (RuleState.DISABLED.value,),
             )
             # 若存在 v2.0 spread_activation 表，還原後一併強制停用所有價差授權（但保留 spread_group 與 HWM！）

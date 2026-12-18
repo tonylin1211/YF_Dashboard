@@ -230,6 +230,11 @@ class RuleConfigItem(_StrictBase):
     confirm_events: int = Field(ge=1, le=20)
     confirm_window_ms: int = Field(gt=0)
     enabled: bool
+    # 期貨移動保本與移動停損／停利選填參數（純十進位字串，單位：點）
+    breakeven_activate_pts: str | None = None
+    breakeven_offset_pts: str | None = None
+    trailing_activate_pts: str | None = None
+    trailing_drawback_pts: str | None = None
 
     @field_validator("side", mode="before")
     @classmethod
@@ -266,8 +271,24 @@ class RuleConfigItem(_StrictBase):
 
         sl = _parse_positive_decimal_str(self.stop_loss, "stop_loss")
         tp = _parse_positive_decimal_str(self.take_profit, "take_profit")
-        if sl is None and tp is None:
-            raise ValueError("stop_loss 與 take_profit 不得同時為 null")
+        be_act = _parse_positive_decimal_str(self.breakeven_activate_pts, "breakeven_activate_pts")
+        be_off = _parse_non_negative_decimal_str(self.breakeven_offset_pts, "breakeven_offset_pts")
+        tr_act = _parse_non_negative_decimal_str(self.trailing_activate_pts, "trailing_activate_pts")
+        tr_draw = _parse_positive_decimal_str(self.trailing_drawback_pts, "trailing_drawback_pts")
+
+        if sl is None and tp is None and tr_draw is None:
+            raise ValueError("stop_loss 與 take_profit 不得同時為 null（除非啟用移動停損停利 trailing_drawback_pts）")
+        if be_off is not None and be_act is None:
+            raise ValueError("設定 breakeven_offset_pts 時必須同時設定 breakeven_activate_pts")
+        if be_act is not None and be_off is not None and be_off >= be_act:
+            raise ValueError("breakeven_offset_pts 必須小於 breakeven_activate_pts")
+        if tr_act is not None and tr_draw is None:
+            raise ValueError("設定 trailing_activate_pts 時必須同時設定 trailing_drawback_pts")
+        if tr_draw is not None and tr_act is None:
+            # 預設 0 點啟動（立即移動停損）
+            self.trailing_activate_pts = "0"
+        if be_act is not None and be_off is None:
+            self.breakeven_offset_pts = "0"
 
         if self.quantity_mode == QuantityMode.ALL:
             if self.quantity is not None:

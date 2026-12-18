@@ -26,6 +26,10 @@ const form = ref({
   metric: 'POINTS' as 'PRICE' | 'POINTS' | 'PERCENT' | 'TWD',
   stop_loss: '40',
   take_profit: '80',
+  breakeven_activate_pts: '',
+  breakeven_offset_pts: '',
+  trailing_activate_pts: '',
+  trailing_drawback_pts: '',
   quantity_mode: 'ALL' as 'ALL' | 'FIXED',
   quantity: null as number | null,
   confirm_events: 2,
@@ -128,6 +132,10 @@ async function saveDraft() {
     ...form.value,
     stop_loss: form.value.stop_loss?.trim() || null,
     take_profit: form.value.take_profit?.trim() || null,
+    breakeven_activate_pts: form.value.breakeven_activate_pts?.trim() || null,
+    breakeven_offset_pts: form.value.breakeven_offset_pts?.trim() || null,
+    trailing_activate_pts: form.value.trailing_activate_pts?.trim() || null,
+    trailing_drawback_pts: form.value.trailing_drawback_pts?.trim() || null,
     quantity: form.value.quantity_mode === 'ALL' ? null : Number(form.value.quantity || 1),
     enabled: false,
   };
@@ -238,7 +246,13 @@ async function disableRule(ruleId: string) {
               <td class="mono">{{ r.spec.contract_key }} ({{ r.spec.side }})</td>
               <td>{{ r.spec.classification }} / {{ r.spec.session }}</td>
               <td class="mono">
-                {{ r.spec.metric }}｜SL: {{ r.spec.stop_loss ?? '—' }} ｜TP: {{ r.spec.take_profit ?? '—' }}
+                <div>{{ r.spec.metric }}｜SL: {{ r.spec.stop_loss ?? '—' }} ｜TP: {{ r.spec.take_profit ?? '—' }}</div>
+                <div
+                  v-if="r.spec.breakeven_activate_pts || r.spec.trailing_drawback_pts"
+                  style="font-size:11px;color:#6ee7b7"
+                >
+                  保本: {{ r.spec.breakeven_activate_pts ?? '—' }}點(+{{ r.spec.breakeven_offset_pts ?? '0' }}) ｜移動: {{ r.spec.trailing_activate_pts ?? '0' }}點啟動 / 回吐{{ r.spec.trailing_drawback_pts ?? '—' }}點
+                </div>
               </td>
               <td class="mono">{{ r.spec.quantity_mode }} {{ r.spec.quantity ?? '' }}</td>
               <td class="mono">{{ r.spec.confirm_events }} 筆 / {{ r.spec.confirm_window_ms }}ms</td>
@@ -246,7 +260,13 @@ async function disableRule(ruleId: string) {
                 <span
                   v-if="r.latest_activation"
                   class="badge"
-                  :class="r.latest_activation.state === 'ARMED' ? 'badge-ok' : 'badge-muted'"
+                  :class="
+                    r.latest_activation.state === 'ARMED'
+                      ? 'badge-ok'
+                      : r.latest_activation.state === 'OBSERVE_ARMED'
+                      ? 'badge-observe'
+                      : 'badge-muted'
+                  "
                 >
                   {{ r.latest_activation.state }}
                 </span>
@@ -262,7 +282,7 @@ async function disableRule(ruleId: string) {
                     預覽試算並啟用
                   </button>
                   <button
-                    v-if="r.latest_activation?.state === 'ARMED'"
+                    v-if="r.latest_activation?.state === 'ARMED' || r.latest_activation?.state === 'OBSERVE_ARMED'"
                     class="btn btn-sm btn-danger"
                     @click="disableRule(r.rule_id)"
                   >
@@ -325,6 +345,22 @@ async function disableRule(ruleId: string) {
         <div>
           <label style="font-size:12px;color:var(--muted)">停利門檻 (TP，可留空)</label>
           <input v-model="form.take_profit" class="input mono" style="width:100%" placeholder="例如 80" />
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">期貨移動保本啟動 (獲利點數，選填)</label>
+          <input v-model="form.breakeven_activate_pts" class="input mono" style="width:100%" placeholder="如 30" />
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">期貨保本緩衝點數 (選填)</label>
+          <input v-model="form.breakeven_offset_pts" class="input mono" style="width:100%" placeholder="如 2" />
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">期貨移動停損/停利啟動點數 (0=立即)</label>
+          <input v-model="form.trailing_activate_pts" class="input mono" style="width:100%" placeholder="0 或如 50" />
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted)">期貨高水位回吐點數 (Drawback，選填)</label>
+          <input v-model="form.trailing_drawback_pts" class="input mono" style="width:100%" placeholder="如 20" />
         </div>
         <div>
           <label style="font-size:12px;color:var(--muted)">口數模式</label>
@@ -436,6 +472,9 @@ async function disableRule(ruleId: string) {
           <div>目前對手評估價：<strong class="mono">{{ previewData.eval_price ?? '缺報價' }}</strong></div>
           <div>反推停損觸發價：<strong class="mono">{{ previewData.stop_loss_trigger_price ?? '—' }}</strong></div>
           <div>反推停利觸發價：<strong class="mono">{{ previewData.take_profit_trigger_price ?? '—' }}</strong></div>
+          <div v-if="previewData.breakeven_activate_price">移動保本啟動價：<strong class="mono">{{ previewData.breakeven_activate_price }}</strong></div>
+          <div v-if="previewData.trailing_activate_price">移動停損/停利啟動價：<strong class="mono">{{ previewData.trailing_activate_price }}</strong></div>
+          <div v-if="previewData.initial_trailing_stop_price">初始動態觸發價：<strong class="mono">{{ previewData.initial_trailing_stop_price }}</strong></div>
           <div>當下整列毛損益：<strong class="mono">{{ previewData.current_gross_twd ?? '—' }} TWD</strong></div>
           <div>預計送單口數 / 可平量：<strong class="mono">{{ previewData.order_qty }} / {{ previewData.closeable_qty }}</strong></div>
           <div>預估保護限價 (IOC)：<strong class="mono">{{ previewData.estimated_limit_price ?? '—' }}</strong></div>

@@ -83,6 +83,9 @@ export interface PositionRow {
   position_key: string;
   contract_key: string;
   broker_code: string;
+  product_code?: string;
+  is_futures?: boolean;
+  multiplier?: string;
   side: 'LONG' | 'SHORT';
   qty: number;
   avg_price: string;
@@ -105,8 +108,23 @@ export interface PositionRow {
     activation_id: string;
     rule_id: string;
     version: number;
+    state?: string;
     expires_at: string;
   } | null;
+  trailing?: {
+    enabled: boolean;
+    hwm_profit_pts: string | null;
+    hwm_eval_price: string | null;
+    breakeven_armed: boolean;
+    trailing_armed: boolean;
+    dynamic_trigger_price: string | null;
+    stop_loss: string | null;
+    take_profit: string | null;
+    breakeven_activate_pts: string | null;
+    breakeven_offset_pts: string | null;
+    trailing_activate_pts: string | null;
+    trailing_drawback_pts: string | null;
+  };
 }
 
 export interface PositionsPayload {
@@ -141,6 +159,10 @@ export interface RuleItem {
     confirm_events: number;
     confirm_window_ms: number;
     enabled: boolean;
+    breakeven_activate_pts?: string | null;
+    breakeven_offset_pts?: string | null;
+    trailing_activate_pts?: string | null;
+    trailing_drawback_pts?: string | null;
   };
   latest_activation: {
     activation_id: string;
@@ -164,6 +186,11 @@ export interface RulePreview {
   eval_price: string | null;
   stop_loss_trigger_price: string | null;
   take_profit_trigger_price: string | null;
+  breakeven_activate_price?: string | null;
+  trailing_activate_price?: string | null;
+  initial_trailing_stop_price?: string | null;
+  observe_mode?: boolean;
+  warnings?: string[];
   current_gross_twd: string | null;
   closeable_qty: number;
   order_qty: number;

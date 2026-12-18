@@ -48,6 +48,7 @@ from shioaji_guard.db.models import (
     FillRow,
     GroupMemberRow,
     ProtectionGroupRow,
+    RuleTrailingStateRow,
     RuleVersionRow,
 )
 from shioaji_guard.db.repository import GuardRepository
@@ -68,6 +69,7 @@ from shioaji_guard.domain.models import (
     FillEvent,
     MarginSnapshot,
     RealizedPnlItem,
+    RuleTrailingSnapshot,
     make_position_key,
 )
 from shioaji_guard.execution.manager import ExecutionGate
@@ -550,13 +552,24 @@ class GuardEngine:
 
         with self.repo.session() as sess:
             armed_acts = sess.scalars(
-                select(ActivationRow).where(ActivationRow.state == RuleState.ARMED.value)
+                select(ActivationRow).where(
+                    ActivationRow.state.in_((RuleState.ARMED.value, RuleState.OBSERVE_ARMED.value))
+                )
             ).all()
             rule_rows: dict[tuple[str, int], RuleVersionRow] = {}
+            tr_rows: dict[str, RuleTrailingSnapshot] = {}
             for act in armed_acts:
                 r = sess.get(RuleVersionRow, (act.rule_id, act.version))
                 if r is not None:
                     rule_rows[(act.rule_id, act.version)] = r
+                tr = sess.get(RuleTrailingStateRow, act.activation_id)
+                if tr is not None:
+                    tr_rows[act.activation_id] = RuleTrailingSnapshot(
+                        hwm_profit_pts=Decimal(tr.hwm_profit_pts) if tr.hwm_profit_pts is not None else None,
+                        hwm_eval_price=Decimal(tr.hwm_eval_price) if tr.hwm_eval_price is not None else None,
+                        breakeven_armed=bool(tr.breakeven_armed),
+                        trailing_armed=bool(tr.trailing_armed),
+                    )
 
         for act in armed_acts:
             r_row = rule_rows.get((act.rule_id, act.version))
@@ -583,6 +596,7 @@ class GuardEngine:
                 epoch=pos.epoch,
                 revision=pos.revision,
             )
+            prev_tr = tr_rows.get(act.activation_id, RuleTrailingSnapshot())
             outcome = evaluate_rule(
                 spec,
                 basis,
@@ -590,7 +604,34 @@ class GuardEngine:
                 now_utc=now_utc,
                 instrument=inst,
                 now_mono_ms=now_mono_ms,
+                trailing=prev_tr if spec.has_trailing else None,
             )
+
+            # 期貨移動停損停利：僅於有效五檔報價時將新 HWM 與啟動旗標硬持久化至 SQLite
+            if spec.has_trailing and outcome.valid_quote and outcome.next_trailing is not None:
+                nt = outcome.next_trailing
+                if nt != prev_tr:
+                    now_us = to_utc_us(now_utc)
+                    with self.repo.begin_immediate() as sess:
+                        tr_db = sess.get(RuleTrailingStateRow, act.activation_id)
+                        if tr_db is None:
+                            tr_db = RuleTrailingStateRow(
+                                activation_id=act.activation_id,
+                                position_key=act.position_key,
+                                updated_at_us=now_us,
+                            )
+                            sess.add(tr_db)
+                        tr_db.hwm_profit_pts = str(nt.hwm_profit_pts) if nt.hwm_profit_pts is not None else None
+                        tr_db.hwm_eval_price = str(nt.hwm_eval_price) if nt.hwm_eval_price is not None else None
+                        if nt.breakeven_armed and not tr_db.breakeven_armed:
+                            tr_db.breakeven_armed = True
+                            tr_db.breakeven_armed_at_us = now_us
+                        if nt.trailing_armed and not tr_db.trailing_armed:
+                            tr_db.trailing_armed = True
+                            tr_db.trailing_armed_at_us = now_us
+                        tr_db.last_valid_eval_us = now_us
+                        tr_db.updated_at_us = now_us
+
             confirmed_hit, locked_quote, _cnt = self.confirmer.push(
                 rule=spec,
                 book=quote,
@@ -599,7 +640,16 @@ class GuardEngine:
             )
 
             if confirmed_hit is not None and locked_quote is not None:
-                if pos.classification == Classification.GROUPED or spec.classification == Classification.GROUPED:
+                if act.state == RuleState.OBSERVE_ARMED.value or self.cfg.environment == EnvironmentMode.OBSERVE:
+                    obs_res = self.gate.record_observe_trigger(
+                        activation_id=act.activation_id,
+                        hit_side=confirmed_hit,
+                        trigger_quote=locked_quote,
+                        outcome=outcome,
+                    )
+                    if obs_res:
+                        results.append(obs_res)
+                elif pos.classification == Classification.GROUPED or spec.classification == Classification.GROUPED:
                     self.alerts.raise_alert(
                         severity=AlertSeverity.HIGH,
                         code="GROUPED_RULE_ALERT",
@@ -1010,7 +1060,11 @@ class GuardEngine:
 
         with self.repo.session() as sess:
             armed_count = len(
-                sess.scalars(select(ActivationRow).where(ActivationRow.state == RuleState.ARMED.value)).all()
+                sess.scalars(
+                    select(ActivationRow).where(
+                        ActivationRow.state.in_((RuleState.ARMED.value, RuleState.OBSERVE_ARMED.value))
+                    )
+                ).all()
             )
             unresolved_intents = len(
                 sess.scalars(
@@ -1146,10 +1200,21 @@ class GuardEngine:
         items: list[dict[str, Any]] = []
 
         with self.repo.session() as sess:
-            armed_by_pk = {
-                a.position_key: a
-                for a in sess.scalars(select(ActivationRow).where(ActivationRow.state == RuleState.ARMED.value)).all()
-            }
+            active_acts = sess.scalars(
+                select(ActivationRow).where(
+                    ActivationRow.state.in_((RuleState.ARMED.value, RuleState.OBSERVE_ARMED.value))
+                )
+            ).all()
+            armed_by_pk = {a.position_key: a for a in active_acts}
+            rule_by_act: dict[str, dict[str, Any]] = {}
+            tr_by_act: dict[str, RuleTrailingStateRow] = {}
+            for a in active_acts:
+                rv = sess.get(RuleVersionRow, (a.rule_id, a.version))
+                if rv is not None:
+                    rule_by_act[a.activation_id] = json.loads(rv.rule_json)
+                tr = sess.get(RuleTrailingStateRow, a.activation_id)
+                if tr is not None:
+                    tr_by_act[a.activation_id] = tr
 
         for p in self.tracker.positions.values():
             if side and p.side.value != side.upper():
@@ -1172,12 +1237,63 @@ class GuardEngine:
 
             closeable, ext_open, sys_res = self.gate.compute_closeable_qty(p, self._broker_orders_cache)
             act = armed_by_pk.get(p.position_key)
+            is_futures = inst is not None and inst.right is None
+
+            # 組合期貨移動停損停利即時狀態（含動態觸發價）
+            trailing_payload: dict[str, Any] = {
+                "enabled": False,
+                "hwm_profit_pts": None,
+                "hwm_eval_price": None,
+                "breakeven_armed": False,
+                "trailing_armed": False,
+                "dynamic_trigger_price": None,
+                "stop_loss": None,
+                "take_profit": None,
+                "breakeven_activate_pts": None,
+                "breakeven_offset_pts": None,
+                "trailing_activate_pts": None,
+                "trailing_drawback_pts": None,
+            }
+            if act is not None:
+                rspec_d = rule_by_act.get(act.activation_id, {})
+                tr_row = tr_by_act.get(act.activation_id)
+                has_tr = bool(
+                    rspec_d.get("breakeven_activate_pts") is not None
+                    or rspec_d.get("trailing_drawback_pts") is not None
+                )
+                dyn_px_str: str | None = None
+                if has_tr and tr_row is not None:
+                    d_sign = Decimal("1") if p.side == Side.LONG else Decimal("-1")
+                    floors: list[Decimal] = []
+                    if tr_row.breakeven_armed:
+                        floors.append(Decimal(rspec_d.get("breakeven_offset_pts") or "0"))
+                    if tr_row.trailing_armed and tr_row.hwm_profit_pts is not None and rspec_d.get("trailing_drawback_pts"):
+                        floors.append(Decimal(tr_row.hwm_profit_pts) - Decimal(rspec_d["trailing_drawback_pts"]))
+                    if floors:
+                        dyn_px_str = str(p.avg_price + d_sign * max(floors))
+                trailing_payload = {
+                    "enabled": has_tr,
+                    "hwm_profit_pts": tr_row.hwm_profit_pts if tr_row else None,
+                    "hwm_eval_price": tr_row.hwm_eval_price if tr_row else None,
+                    "breakeven_armed": bool(tr_row.breakeven_armed) if tr_row else False,
+                    "trailing_armed": bool(tr_row.trailing_armed) if tr_row else False,
+                    "dynamic_trigger_price": dyn_px_str,
+                    "stop_loss": rspec_d.get("stop_loss"),
+                    "take_profit": rspec_d.get("take_profit"),
+                    "breakeven_activate_pts": rspec_d.get("breakeven_activate_pts"),
+                    "breakeven_offset_pts": rspec_d.get("breakeven_offset_pts"),
+                    "trailing_activate_pts": rspec_d.get("trailing_activate_pts"),
+                    "trailing_drawback_pts": rspec_d.get("trailing_drawback_pts"),
+                }
 
             items.append(
                 {
                     "position_key": p.position_key,
                     "contract_key": p.contract_key,
                     "broker_code": p.broker_code,
+                    "product_code": inst.product_code if inst else "",
+                    "is_futures": is_futures,
+                    "multiplier": str(inst.multiplier) if inst else "1",
                     "side": p.side.value,
                     "qty": p.qty,
                     "avg_price": str(p.avg_price),
@@ -1200,10 +1316,12 @@ class GuardEngine:
                         "activation_id": act.activation_id,
                         "rule_id": act.rule_id,
                         "version": act.version,
+                        "state": act.state,
                         "expires_at": from_utc_us(act.expires_at_us).isoformat(),
                     }
                     if act
                     else None,
+                    "trailing": trailing_payload,
                 }
             )
 
