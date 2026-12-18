@@ -1,8 +1,8 @@
 # 永豐期權帳務與自動平倉系統｜系統分析書 SA（v2.0 垂直價差複式平倉與移動停利）
 
-**版本 2.0　｜　2026-12-18　｜　需求基準規格　｜　使用者、分析師及驗收人員**
+**版本 2.0.1　｜　2026-12-19　｜　需求基準規格（含永豐 SIM 實測邊界修訂）　｜　使用者、分析師及驗收人員**
 
-本文件承接 [Shioaji_SA_v1.0.md](Shioaji_SA_v1.0.md) 之全部安全鐵則（FR01–FR10），針對**臺指選擇權「賣近買遠垂直價差複式單（Credit Vertical Spread）」**擴充組合監控、移動停利／移動保本／固定硬停損、受控複式 `IOC` 平倉（零斷腿原則），以及 **Telegram Bot 即時異常通知**（參考使用者既有 `ptt_monitor/notifier.py` 架構並強化安全與可靠性）。本版採**兩階段交付**：先完成 **Phase 1（`OBSERVE` 唯讀驗證與 Telegram 推播）**，確認真實盤勢運作穩定後，再進入 **Phase 2（`SIM` 實測關卡 → `LIVE` 複式實單）**。
+本文件承接 [Shioaji_SA_v1.0.md](Shioaji_SA_v1.0.md) 之全部安全鐵則（FR01–FR10），針對**臺指選擇權「賣近買遠垂直價差複式單（Credit Vertical Spread）」**擴充組合監控、移動停利／移動保本／固定硬停損、受控複式 `IOC` 平倉（零斷腿原則），以及 **Telegram Bot 即時異常通知**（參考使用者既有 `ptt_monitor/notifier.py` 架構並強化安全與可靠性）。本版採**兩階段交付**：先完成 **Phase 1（`OBSERVE` 唯讀驗證與 Telegram 推播）**，確認真實盤勢運作穩定後，再進入 **Phase 2（`REPLAY` 全狀態機驗證 → 1 口極小額 `LIVE` 冒煙關卡 → 開放複式實單）**。
 
 ---
 
@@ -41,7 +41,7 @@
 |---|---|---|---|---|
 | **FR11** | 垂直價差群組管理 | 自動偵測符合「賣近買遠」條件的候選配對，經操作者確認綁定為 `CREDIT_SPREAD` 群組；計算開倉淨收、價差寬度、最大風險與即時組合估值 | 同一部位不可同時綁定兩個群組或獨立單腿規則；任一腳口數／成本異動即失效舊授權 | **Phase 1** |
 | **FR12** | 組合移動停利／保本／硬停損 | 以雙腳即時合法五檔合成平倉淨成本 $P_{\text{net}}$，支援固定硬停損、獲利封頂直接停利、移動保本、以及「啟動門檻 + 高水位 (HWM) 移動停利」 | 嚴禁使用 `last` 最新成交價更新 HWM；任一腳缺報價、試撮、過期或點差超限均暫停更新與觸發 | **Phase 1** |
-| **FR13** | 複式原生平倉與受控重試 | Phase 1 在 `OBSERVE` 產出「預計複式平倉方向、淨價、口數與原因」模擬紀錄；Phase 2 透過 `place_comboorder` (`LMT/IOC/Cover`) 執行原子平倉與有限次重試 | 禁止 `ROD`／`MKT`／開新倉／自動拆腿；須先通過 `SIM` 實測關卡才開放 `LIVE` | **Phase 1 (模擬) / Phase 2 (實單)** |
+| **FR13** | 複式原生平倉與受控重試 | Phase 1 在 `OBSERVE` 產出「預計複式平倉方向、淨價、口數與原因」模擬紀錄；Phase 2 透過 `place_comboorder` (`LMT/IOC/Cover`) 執行原子平倉與有限次重試 | 禁止 `ROD`／`MKT`／開新倉／自動拆腿；因永豐 `SIM` 實測不支援複式單，須先通過 `REPLAY` T27–T31 全狀態機驗收與 1 口極小額 `LIVE` 人工監看冒煙關卡（T32）始開放常態使用 | **Phase 1 (模擬) / Phase 2 (實單)** |
 | **FR14** | Telegram Bot 即時通知 | 參考使用者 `ptt_monitor/notifier.py` 架構，針對重大異常、複式平倉失敗轉 `MANUAL`、`OBSERVE` 模擬觸發告警與心跳逾時，透過 Telegram Bot API 即時推播至操作者手機（並保留 SMTP 備援） | Token 與 `chat_id` 僅存 `.env`、訊息僅含安全摘要與 `trace_id`，嚴禁夾帶金鑰、完整帳號或憑證；確認已讀不解鎖 | **Phase 1** |
 | **FR15** | 多組配對硬持久化與重啟復原 | 以 SQLite WAL 硬持久化多組垂直價差之雙腳綁定、口數分配、開倉成本與 `dseq` 批號參照；支援同時持有多組（含共用履約價拆分配對）；斷線／重啟自動重綁並支援備份與 YAML 匯出 | 遇多組歧義絕不自動猜配；任一腳缺失或總分配口數超出現有持倉時立即轉 `BROKEN_PAIR` 並發 Telegram 告警 | **Phase 1** |
 
@@ -52,7 +52,7 @@
 | 階段 | 執行模式 | 使用憑證 | 核心驗收目標 |
 |---|---|---|---|
 | **Phase 1（先行）** | `REPLAY` + `OBSERVE` | 現有**唯讀** API KEY（無須 CA） | 1. 真實正式盤中準確辨識並綁定賣近買遠價差組<br>2. 即時顯示合成平倉淨價、組合毛損益與 HWM 高水位曲線／數值<br>3. 驗證硬停損、移動保本、移動停利在真實日夜盤點差下不被假報價洗盤（`OBSERVE_ONLY` 紀錄，0 實單）<br>4. 實測 **Telegram Bot 即時推播** 100% 準時送達操作者手機 |
-| **Phase 2（後續）** | `SIM` 關卡 → `LIVE` | 具備**交易權限** API KEY + 有效電子憑證 CA | 1. 必先在 `SIM` 環境實測驗證 Bear Call / Bull Put 複式平倉之 `legs`、`action`、淨價正負號、逐腳成交核對與重試耗盡轉 `MANUAL` + Telegram 通知<br>2. 通過 `SIM` 驗收與 T21–T33 自動化測試後，始可於 `LIVE` 開啟單組小口數複式自動平倉 |
+| **Phase 2（後續）** | `REPLAY` 全測 → 1 口 `LIVE` 冒煙 → `LIVE` | 具備**交易權限** API KEY（已完成永豐單式 `SIM` 測通）+ 有效電子憑證 CA | 1. **永豐 `SIM` 實測限制（2026-12-19 實證）**：`shioaji==1.8.1` 於 `simulation=True` 明確拒絕 `place_comboorder` 與 `update_combostatus`（`Combo orders are not available in paper/simulation mode`），無法於永豐 `SIM` 進行複式單撮合驗證<br>2. 改採雙重安全關卡：先於本機 `REPLAY` 100% 通過 T21–T31 與 T33 全部狀態機驗證，再於正式盤人工監看下以 **1 口極小額／窄價差單** 執行 T32 `LIVE` 冒煙驗證（核對 `ComboOrder.action`、`ComboBase.action`、淨價正負號與雙腳成交回報），通過後始開放常態複式自動平倉 |
 
 ---
 

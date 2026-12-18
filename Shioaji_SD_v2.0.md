@@ -1,6 +1,6 @@
 # 永豐期權帳務與自動平倉系統｜系統設計書 SD（v2.0 垂直價差複式平倉與 Telegram 通知）
 
-**版本 2.0　｜　2026-12-18　｜　Python 開發、測試與維運基準（零程式碼改動，設計定案版）**
+**版本 2.0.1　｜　2026-12-19　｜　Python 開發、測試與維運基準（含永豐 SIM 實測邊界修訂）**
 
 本設計書對應 [Shioaji_SA_v2.0.md](Shioaji_SA_v2.0.md) 之 FR11–FR15，並完全向下相容 [Shioaji_SD_v1.0.md](Shioaji_SD_v1.0.md)（v1.0 單腳功能與 T01–T20 驗收測試維持 100% 不破壞）。所有券商複式 API 介面均已於本機實測核對 **`shioaji==1.8.1`** SDK 原始型別定義；即時通知介面參考使用者既有 `tonylin1211/ptt_monitor/notifier.py` 之 Telegram Bot 架構並強化安全性與非同步重試。
 
@@ -26,12 +26,12 @@ flowchart TD
 
 ### Phase 1 與 Phase 2 實作邊界表
 
-| 模組 | Phase 1（`OBSERVE` 先行上線） | Phase 2（`SIM` 關卡 → `LIVE` 實單） |
+| 模組 | Phase 1（`OBSERVE` 先行上線） | Phase 2（`REPLAY` 全測 → 1 口 `LIVE` 冒煙 → `LIVE` 實單） |
 |---|---|---|
 | **垂直價差群組與估值** | 完整實作 `SpreadGroup` 綁定、候選辨識、純 Decimal 組合淨價與雙腳點差／時間差過濾 | 沿用 Phase 1，無須重寫 |
 | **HWM 與移動停利／保本／硬停損** | 完整實作 SQLite HWM 持久化、防抖確認、`OBSERVE_ONLY` 模擬觸發記錄與 P02/P03 預覽面板 | 啟用實際觸發轉送 `ComboExecutionGate` |
 | **Telegram 即時通知** | 完整實作 `TelegramNotifier`（參考 `ptt_monitor/notifier.py`，升級 `HTML` 跳脫、5s 超時、10/30/120s 退避重試、Token 脫敏與 P04 測試鈕），於 `OBSERVE` 實測收發 | 接軌複式平倉完成／重試耗盡轉 `MANUAL` 即時推播（並支援 SMTP 備援） |
-| **複式原生下單 (`place_comboorder`)** | 僅定義 Protocol 與 `ReplayBrokerAdapter` 離線回放測試；`OBSERVE` 強制封鎖實單 | 實作 `ShioajiBrokerAdapter.place_combo_close_order()`、通過 `SIM` 實測驗收關卡後開放 `LIVE` |
+| **複式原生下單 (`place_comboorder`)** | 僅定義 Protocol 與 `ReplayBrokerAdapter` 離線回放測試；`OBSERVE` 強制封鎖實單 | 實作 `ShioajiBrokerAdapter.place_combo_close_order()`、通過 `REPLAY` T27–T31 與 1 口極小額 `LIVE` 冒煙關卡（T32）後開放常態使用 |
 
 ---
 
@@ -67,12 +67,16 @@ combo_trade: sj.ComboTrade = self._api.place_comboorder(
 )
 ```
 
-### 2.2 `SIM` 實測關卡（Phase 2 進入 `LIVE` 前強制檢查）
-因 `shioaji==1.8.1` 同時相容帶方向 `ComboBase` 與無方向 `ComboOrder.action`，且期交所對 Call Spread 與 Put Spread 淨價正負號有特定規範，**Phase 2 程式碼完成後，強制於 `SIM` 環境執行以下實測清單並留存 LOG 證據，全部通過始得解除 `LIVE` 鎖定**：
-1. 驗證 `Bear Call Spread`（`SELL 40000C + BUY 40200C`）平倉送單之 `net_limit_price` 正負號、回報 `ComboStatus.status` 與 `ComboStatus.deals` 雙腳成交結構。
-2. 驗證 `Bull Put Spread`（`SELL 36500P + BUY 36200P`）平倉送單之 `net_limit_price` 正負號與雙腳成交結構。
-3. 驗證 `api.update_combostatus(account=...)`、`api.list_combotrades()` 與 `api.cancel_comboorder(combo_trade)` 在逾時或部分狀態下的對帳行為。
-4. 驗證收到 `sj.OrderOutcomeUnknownError` 時確實轉 `UNKNOWN` 且絕不重送。
+### 2.2 永豐 `SIM` 實測邊界與 Phase 2 上線前關卡（2026-12-19 實測修訂）
+2026-12-19 以具交易／模擬權限之 API Key 於 `shioaji==1.8.1` + `Shioaji(simulation=True)` 實機探測結果確認：
+- **永豐 `SIM` 明確不支援複式委託與複式查單**：呼叫 `api.place_comboorder()` 與 `api.update_combostatus()` 皆直接由 SDK 拋出 `ShioajiValueError: Combo orders are not available in paper/simulation mode`（但 `SIM` 可用於新 API Key 的單式期貨模擬下單測通、`list_positions`、`list_trades`、`margin` 與雙腳行情訂閱測試）。
+- **SDK 預設欄位風險備忘**：建構 `sj.ComboOrder(...)` 時若未顯式傳入 `action`，`shioaji==1.8.1` 會預設帶入 `action=Action.Sell`，同時兩支腳 `ComboBase` 各自也帶有 `action=Buy/Sell`。
+
+因此，**Phase 2 程式碼完成後，改採「雙關卡驗證」並留存完整 JSONL LOG 證據，全部通過始得常態啟用 `LIVE` 複式自動平倉**：
+1. **關卡一（`REPLAY` 全狀態機驗收 T27–T31）**：於離線回放完整驗證 `LMT/IOC/Cover` 契約鎖定、有限次重試、部分成交口數遞減、重試耗盡／超滑價頂轉 `MANUAL` + Telegram、`RETRY_WAIT` 期間 `halt()` 中止、以及收到 `sj.OrderOutcomeUnknownError` 時轉 `UNKNOWN` 絕不重送。
+2. **關卡二（正式盤人工監看下 1 口極小額 `LIVE` 冒煙 T32）**：
+   - 於操作者全程人工監看下，以 **1 口極窄／低權利金深價外 Bear Call Spread 與 Bull Put Spread** 各執行 1 次 `LIVE` 複式平倉冒煙驗證。
+   - 核對 `ComboOrder.action` 與 `ComboBase.action` 之組合方向、`net_limit_price` 正負號、`api.update_combostatus(account=...)`、`api.list_combotrades()` 與 `ComboStatus.deals` 雙腳成交結構及帳務對帳 100% 一致。
 
 ### 2.3 複式淨價跳動級距檢核（Tick Ladder）
 - 選擇權垂直價差淨價依期交所價差跳動單位檢核（以淨價絕對值 $|p|$ 對照 `TXO_STD` 級距表，並保留符號；允許淨價為正、零或負數，並檢查不得超出雙腳各自漲跌停推導之合法淨價上下限）。
@@ -263,10 +267,10 @@ WebSocket `/api/v1/events` 新增事件類型：`SPREAD_QUOTE_UPDATE`（含最�
   2. 模擬斷線重連與完整程序重啟：驗證兩組配對、各自開倉淨收與 HWM 100% 自動恢復（且重啟仍維持 `halted=True`），且查詢失敗 (`ERROR`) 絕不抹除既有配對。
   3. 模擬外部人工平掉 1 口共用腳使實際口數 `< 總分配口數`：驗證兩組同時轉 `BROKEN_PAIR`、授權失效並發送 `CRITICAL` Telegram 告警；若雙腳均歸零則自動歸檔 `CLOSED`。
 
-### Phase 2 驗收案例（`SIM` 實測關卡 + 原生複式受控平倉）
+### Phase 2 驗收案例（`REPLAY` 狀態機全測 + 1 口極小額 `LIVE` 冒煙關卡）
 - **T27 原生複式 `LMT/IOC/Cover` 契約鎖定**：驗證唯一送單入口 `ComboExecutionGate` 送出的 `ComboOrder` 必為 `PriceSpread + LMT + IOC + Cover`，且複式淨價符合合法價梯；任何嘗試送 `ROD`/`MKT`/`New` 或拆腿送單皆被拒絕。
 - **T28 受控有限次重試成功收斂**：模擬第 1 次複式 `IOC` 0 成交、第 2 次重試於總滑價硬頂內全成，驗證 `combo_attempt` 完整紀錄 2 次嘗試、`combo_leg_fill` 雙腳去重正確、最終收斂 `DONE`。
 - **T29 部分成交口數遞減防反手**：模擬 2 口垂直價差第 1 次複式 `IOC` 成交 1 口，驗證第 2 次重試口數嚴格縮減為 `1` 口，絕不超平。
 - **T30 重試耗盡或突破總滑價硬頂轉 `MANUAL` + Telegram**：驗證達最大重試次數或最新淨價突破 `max_limit_price` 時，立即中止、絕不自動拆腿、鎖定 `MANUAL` 並即刻推播 `CRITICAL` Telegram 告警。
 - **T31 重試等待期間緊急停止 (`halt`)**：模擬意圖處於 `RETRY_WAIT` 時操作者點擊緊急停止，驗證零後續重試送出，安全收斂。
-- **T32 `SIM` 實機冒煙關卡**：於永豐 `SIM` 環境實際送出 Bear Call 與 Bull Put 複式平倉單，核對 `place_comboorder`、`update_combostatus`、`ComboStatus.deals` 雙腳成交與淨價正負號完全正確後，始准許切換 `LIVE`。
+- **T32 1 口極小額 `LIVE` 人工監看冒煙關卡**（因永豐 `SIM` 實測明確拒絕 `place_comboorder`）：在完成 T27–T31 且操作者全程人工監看下，以 1 口極低權利金／窄價差之 Bear Call 與 Bull Put 於正式盤各執行 1 次複式平倉冒煙，核對 `place_comboorder`、`ComboOrder.action`、`update_combostatus`、`ComboStatus.deals` 雙腳成交與淨價正負號完全正確後，始開放常態自動平倉。
