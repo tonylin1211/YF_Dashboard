@@ -129,10 +129,11 @@ def is_kgi_sim_open(now_utc: datetime) -> tuple[bool, str]:
 
 
 def find_lib_cg_crypt(explicit_path: str | None = None) -> Path | None:
-    """依序尋找 Linux `libCGCrypt.so` 憑證簽章動態函式庫路徑。"""
-    candidates: list[Path] = []
+    """依序尋找 Linux `libCGCrypt.so` 憑證簽章動態函式庫路徑。若明確指定 `explicit_path`，僅檢查該路徑絕不靜默退回。"""
     if explicit_path:
-        candidates.append(Path(explicit_path))
+        p = Path(explicit_path)
+        return p if p.is_file() else None
+    candidates: list[Path] = []
     env_p = os.environ.get("KGI_LIBCGCRYPT_PATH", "").strip()
     if env_p:
         candidates.append(Path(env_p))
@@ -478,6 +479,7 @@ class KgiBrokerAdapter:
         logger: GuardLogger | None = None,
         sdk_factory: Callable[[str, str, bool], Any] | None = None,
         max_subscriptions: int = 120,
+        min_acct_query_interval_s: float | None = None,
     ) -> None:
         self.mode = mode
         self._alias = account_alias
@@ -489,6 +491,13 @@ class KgiBrokerAdapter:
         self._logger = logger
         self._sdk_factory = sdk_factory
         self._max_subscriptions = max_subscriptions
+        # 凱基實測帳務查詢（Margin / PositionDetail / OrderReport / COVER）強制 >= 5 秒冷卻；
+        # 單元測試注入 sdk_factory 時預設為 0.0 秒以維持高速執行。
+        self._min_acct_query_interval_s = (
+            float(min_acct_query_interval_s)
+            if min_acct_query_interval_s is not None
+            else (0.0 if sdk_factory is not None else 5.2)
+        )
 
         self._api: Any = None
         self._kgi_mod: Any = None
@@ -496,6 +505,8 @@ class KgiBrokerAdapter:
         self._connected = False
 
         self._lock = threading.RLock()
+        self._acct_query_lock = threading.Lock()
+        self._last_acct_query_mono: float = 0.0
         self._instruments_by_key: dict[str, InstrumentSpec] = {}
         self._code_to_key: dict[str, str] = {}
         self._key_to_code: dict[str, str] = {}
@@ -591,17 +602,31 @@ class KgiBrokerAdapter:
             safe = redact_text(str(exc), [person_id, password])
             raise BrokerAuthError(f"凱基 kgisuperpy 登入失敗 [{type(exc).__name__}]：{safe}") from None
 
+        if self._api is None or not (
+            hasattr(self._api, "show_account")
+            or hasattr(self._api, "list_accounts")
+            or hasattr(self._api, "FutAccount")
+        ):
+            raise BrokerAuthError(
+                "凱基登入未完成（回傳物件缺少帳務介面；常見原因：CA 簽章失敗或 $HOME/<身分證>.dat 內 PFX 路徑錯誤）"
+            )
+
         # 精確比對並綁定指定期貨帳戶（FR01 / T01 絕不回退至其他帳戶）
+        # kgisuperpy 2.1.4 正式方法為 show_account()（欄位鍵為 account / broker_id / account_flag）
         try:
-            if hasattr(self._api, "list_accounts"):
+            accts: list[Any] = []
+            if hasattr(self._api, "show_account"):
+                accts = list(self._api.show_account() or [])
+            elif hasattr(self._api, "list_accounts"):
                 accts = list(self._api.list_accounts() or [])
-                if accts and not any(
-                    str(_get_field(a, "account_id", "Account", "AcctNo", default="")).strip() == self._target_account_id
-                    for a in accts
-                ):
-                    raise AccountNotFoundError(
-                        f"凱基登入後找不到指定白名單期貨帳戶 ****{self._target_account_id[-4:]}（拒絕退回其他帳戶）"
-                    )
+
+            if accts and not any(
+                str(_get_field(a, "account", "account_id", "Account", "AcctNo", default="")).strip() == self._target_account_id
+                for a in accts
+            ):
+                raise AccountNotFoundError(
+                    f"凱基登入後找不到指定白名單期貨帳戶 ****{self._target_account_id[-4:]}（拒絕退回其他帳戶）"
+                )
             if hasattr(self._api, "set_FutAccount"):
                 self._api.set_FutAccount(self._target_account_id)
         except AccountNotFoundError:
@@ -704,6 +729,19 @@ class KgiBrokerAdapter:
         with self._lock:
             return set(self._subscribed_keys)
 
+    def _pace_acct_query(self) -> None:
+        """遵守凱基帳務主機 5 秒查詢冷卻（避免觸發「查詢間隔小於5秒」回傳 None）。"""
+        if self._min_acct_query_interval_s <= 0:
+            return
+        with self._acct_query_lock:
+            now_m = pytime.monotonic()
+            if self._last_acct_query_mono > 0:
+                elapsed = now_m - self._last_acct_query_mono
+                wait_s = self._min_acct_query_interval_s - elapsed
+                if wait_s > 0:
+                    pytime.sleep(wait_s)
+            self._last_acct_query_mono = pytime.monotonic()
+
     def fetch_margin(self, request_id: str) -> MarginSnapshot:
         now = self._clock.now_utc()
         fut_acct = getattr(self._api, "FutAccount", None) if self._api is not None else None
@@ -718,14 +756,20 @@ class KgiBrokerAdapter:
                 request_id=request_id,
                 error_message="凱基 FutAccount.Margin 介面不可用",
             )
+        self._pace_acct_query()
         raw = fut_acct.Margin()
-        return parse_kgi_margin(raw, request_id=request_id, account_alias=self._alias, now_utc=now)
+        return parse_kgi_margin(raw, request_id=request_id, account_alias=self._alias, now_utc=self._clock.now_utc())
 
     def fetch_positions(self, request_id: str) -> list[RawBrokerPosition]:
         fut_acct = getattr(self._api, "FutAccount", None) if self._api is not None else None
         if fut_acct is None or not hasattr(fut_acct, "PositionDetail"):
             return []
+        self._pace_acct_query()
         raw = fut_acct.PositionDetail()
+        if raw is None:
+            raise BrokerRateLimitError(
+                "凱基 FutAccount.PositionDetail 回傳 None（可能觸發 5 秒查詢節流或暫時逾時，拒絕誤判為空倉）"
+            )
         with self._lock:
             cmap = dict(self._code_to_key)
         return parse_kgi_positions(raw, code_to_key=cmap)
@@ -737,7 +781,10 @@ class KgiBrokerAdapter:
         fut_acct = getattr(self._api, "FutAccount", None) if self._api is not None else None
         if fut_acct is None or not hasattr(fut_acct, "OrderReport"):
             return []
+        self._pace_acct_query()
         raw = fut_acct.OrderReport()
+        if raw is None:
+            raise BrokerRateLimitError("凱基 FutAccount.OrderReport 回傳 None（可能觸發 5 秒查詢節流或暫時逾時）")
         out: list[BrokerOrderInfo] = []
         with self._lock:
             cmap = dict(self._code_to_key)

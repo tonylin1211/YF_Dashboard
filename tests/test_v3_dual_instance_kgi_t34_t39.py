@@ -25,7 +25,7 @@ from shioaji_guard.adapters.kgi_adapter import (
     parse_kgi_margin,
     parse_kgi_positions,
 )
-from shioaji_guard.adapters.protocol import BrokerAuthError
+from shioaji_guard.adapters.protocol import AccountNotFoundError, BrokerAuthError, BrokerRateLimitError
 from shioaji_guard.adapters.replay_adapter import ReplayBrokerAdapter
 from shioaji_guard.adapters.shioaji_adapter import ShioajiBrokerAdapter
 from shioaji_guard.api.app import create_app
@@ -508,3 +508,66 @@ def test_t39_kgi_ca_signing_guard_and_sim_hours_protection() -> None:
     )
     with pytest.raises(BrokerAuthError, match="簽章自檢失敗"):
         kgi_live.connect()
+
+
+def test_kgi_show_account_failed_login_and_none_throttle_guard() -> None:
+    """實測補強：驗證 kgisuperpy 2.1.4 show_account() 帳號比對、登入失敗物件拒登、以及 PositionDetail=None 節流保護。"""
+    t_open = datetime(2026, 12, 16, 14, 0, tzinfo=TZ_TAIPEI).astimezone(TZ_UTC)
+
+    # 1. kgi.login() 回傳未登入空物件（例如 CA .dat 路徑錯誤 5902）-> 必須立刻拋出 BrokerAuthError
+    bad_login = KgiBrokerAdapter(
+        mode=EnvironmentMode.OBSERVE,
+        account_alias="KGI_OBS",
+        broker_id="F004000",
+        account_id="1234547",
+        allowed_products=["TMF", "TXO"],
+        clock=FixedClock(t_open),
+        sdk_factory=lambda _u, _p, _s: object(),
+    )
+    with pytest.raises(BrokerAuthError, match="登入未完成"):
+        bad_login.connect()
+
+    # 2. show_account() 回傳真實 kgisuperpy 欄位鍵 {"account": ..., "broker_id": ...}：不符即拒（T01）
+    class _ShowAccountSdk:
+        class _FutAcct:
+            def PositionDetail(self) -> Any:
+                return None  # 模擬觸發凱基 5 秒查詢冷卻
+
+        FutAccount = _FutAcct()
+
+        def show_account(self) -> list[dict[str, str]]:
+            return [{"broker_id": "F004000", "account": "1234547", "account_flag": "期貨"}]
+
+        def set_FutAccount(self, acct: str) -> None:
+            self.bound = acct
+
+        def logout(self) -> None:
+            pass
+
+    mismatch = KgiBrokerAdapter(
+        mode=EnvironmentMode.OBSERVE,
+        account_alias="KGI_OBS",
+        broker_id="F004000",
+        account_id="9996821",
+        allowed_products=["TMF", "TXO"],
+        clock=FixedClock(t_open),
+        sdk_factory=lambda _u, _p, _s: _ShowAccountSdk(),
+    )
+    with pytest.raises(AccountNotFoundError, match="6821"):
+        mismatch.connect()
+
+    # 3. 帳號相符登入成功，且 PositionDetail() 回傳 None（5 秒冷卻）時必須拋出 BrokerRateLimitError，絕不誤判為空倉
+    matched = KgiBrokerAdapter(
+        mode=EnvironmentMode.OBSERVE,
+        account_alias="KGI_OBS",
+        broker_id="F004000",
+        account_id="1234547",
+        allowed_products=["TMF", "TXO"],
+        clock=FixedClock(t_open),
+        sdk_factory=lambda _u, _p, _s: _ShowAccountSdk(),
+    )
+    ident = matched.connect()
+    assert ident.account_id == "1234547"
+    with pytest.raises(BrokerRateLimitError, match="拒絕誤判為空倉"):
+        matched.fetch_positions("req-none-test")
+    matched.disconnect()

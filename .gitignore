@@ -19,8 +19,16 @@ build/
 *.pem
 *.key
 *.crt
+*.dat
+*.swp
+*.kate-swp
+.*.swp
 config/*.local.yaml
 config/*.local.yml
+
+# 凱基 SDK 執行期產物
+errMsg.ini
+TradeCom.*.log
 
 # 執行期日誌、資料庫、鎖檔與備份
 LOGS/
