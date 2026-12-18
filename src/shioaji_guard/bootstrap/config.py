@@ -29,12 +29,15 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from shioaji_guard.domain.enums import (
+    AlertSeverity,
     Classification,
     EnvironmentMode,
     MetricType,
     QuantityMode,
     SessionKind,
     Side,
+    SpreadCostSource,
+    SpreadStrategyType,
 )
 
 MAX_YAML_BYTES = 256 * 1024  # 256 KiB 上限
@@ -114,6 +117,20 @@ def _parse_positive_decimal_str(val: Any, field_name: str) -> Decimal | None:
         raise ValueError(f"{field_name} 無法解析為十進位數字：{val!r}") from exc
     if not dec.is_finite() or dec <= Decimal("0"):
         raise ValueError(f"{field_name} 必須為嚴格正數：{val!r}")
+    return dec
+
+
+def _parse_non_negative_decimal_str(val: Any, field_name: str) -> Decimal | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, str):
+        raise ValueError(f"{field_name} 必須為非負十進位字串或 null（禁止浮點數）")
+    try:
+        dec = Decimal(val.strip())
+    except InvalidOperation as exc:
+        raise ValueError(f"{field_name} 無法解析為十進位數字：{val!r}") from exc
+    if not dec.is_finite() or dec < Decimal("0"):
+        raise ValueError(f"{field_name} 必須為非負數：{val!r}")
     return dec
 
 
@@ -298,6 +315,154 @@ class ApiSection(_StrictBase):
     require_https_cookie: bool
 
 
+class ComboExecutionConfig(_StrictBase):
+    """v2.0 垂直價差複式執行全域安全上限（A 方案強制零自動拆腿）。"""
+
+    combo_type: Literal["PriceSpread"] = "PriceSpread"
+    price_type: Literal["LMT"] = "LMT"
+    order_type: Literal["IOC"] = "IOC"
+    octype: Literal["Cover"] = "Cover"
+    allow_leg_split_fallback: Literal[False] = False
+    max_order_qty: int = Field(default=5, gt=0)
+    max_retry_attempts: int = Field(default=3, ge=1, le=5)
+    retry_interval_ms: int = Field(default=2000, ge=500, le=10000)
+    per_attempt_slippage_ticks: int = Field(default=2, ge=0, le=20)
+    max_total_slippage_ticks: int = Field(default=6, ge=0, le=50)
+    max_leg_spread_ticks: int = Field(default=5, ge=0)
+    max_combo_spread_ticks: int = Field(default=8, ge=0)
+    max_leg_skew_ms: int = Field(default=1500, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_combo_limits(self) -> ComboExecutionConfig:
+        if self.max_total_slippage_ticks < self.per_attempt_slippage_ticks:
+            raise ValueError("max_total_slippage_ticks 不可小於 per_attempt_slippage_ticks")
+        if self.max_combo_spread_ticks < self.max_leg_spread_ticks:
+            raise ValueError("max_combo_spread_ticks 不可小於 max_leg_spread_ticks")
+        return self
+
+
+class TelegramConfig(_StrictBase):
+    """v2.0 Telegram Bot 即時通知設定（Token 與 chat_id 僅存 .env，嚴禁寫入 YAML）。"""
+
+    enabled: bool = False
+    min_severity: AlertSeverity = AlertSeverity.HIGH
+    notify_on_observe_trigger: bool = True
+    notify_on_combo_filled: bool = True
+    rate_limit_per_minute: int = Field(default=15, ge=1, le=120)
+    fallback_to_smtp_on_fail: bool = True
+
+    @field_validator("min_severity", mode="before")
+    @classmethod
+    def _v_sev(cls, v: Any) -> AlertSeverity:
+        return v if isinstance(v, AlertSeverity) else AlertSeverity(v)
+
+
+class SpreadGroupConfigItem(_StrictBase):
+    """v2.0 垂直價差群組定義（可供安全匯出／跨機重建硬持久化配對）。"""
+
+    spread_id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    strategy_type: SpreadStrategyType
+    short_contract_key: str = Field(min_length=1)
+    long_contract_key: str = Field(min_length=1)
+    allocated_qty: int = Field(gt=0)
+    entry_short_price: str = Field(min_length=1)
+    entry_long_price: str = Field(min_length=1)
+    cost_source: SpreadCostSource = SpreadCostSource.OPERATOR_CONFIRMED
+
+    @field_validator("strategy_type", mode="before")
+    @classmethod
+    def _v_st(cls, v: Any) -> SpreadStrategyType:
+        return v if isinstance(v, SpreadStrategyType) else SpreadStrategyType(v)
+
+    @field_validator("cost_source", mode="before")
+    @classmethod
+    def _v_cs(cls, v: Any) -> SpreadCostSource:
+        return v if isinstance(v, SpreadCostSource) else SpreadCostSource(v)
+
+    @model_validator(mode="after")
+    def _validate_prices(self) -> SpreadGroupConfigItem:
+        cs = _parse_positive_decimal_str(self.entry_short_price, "entry_short_price")
+        cl = _parse_positive_decimal_str(self.entry_long_price, "entry_long_price")
+        assert cs is not None and cl is not None
+        if cs - cl <= Decimal("0"):
+            raise ValueError("賣近買遠垂直價差之開倉淨收權利金 (entry_short_price - entry_long_price) 必須嚴格為正")
+        if self.short_contract_key == self.long_contract_key:
+            raise ValueError("賣腳與買腳不可為同一契約")
+        return self
+
+
+class SpreadRuleConfigItem(_StrictBase):
+    """v2.0 賣近買遠垂直價差之固定停損／封頂停利／移動保本／移動停利規則契約。"""
+
+    id: str = Field(min_length=1)
+    spread_id: str = Field(min_length=1)
+    session: SessionKind
+    quantity_mode: QuantityMode = QuantityMode.ALL
+    quantity: int | None = None
+    hard_sl_pct_of_credit: str | None = None
+    hard_sl_twd: str | None = None
+    hard_tp_pct_of_credit: str | None = None
+    breakeven_activate_pct: str | None = None
+    breakeven_offset_pts: str | None = None
+    trailing_activate_pct: str | None = None
+    trailing_drawback_pts: str | None = None
+    trailing_drawback_pct: str | None = None
+    confirm_events: int = Field(default=2, ge=1, le=20)
+    confirm_window_ms: int = Field(default=5000, gt=0)
+    enabled: bool = False
+
+    @field_validator("session", mode="before")
+    @classmethod
+    def _v_sess(cls, v: Any) -> SessionKind:
+        sess = v if isinstance(v, SessionKind) else SessionKind(v)
+        if sess not in (SessionKind.DAY, SessionKind.NIGHT):
+            raise ValueError("spread_rules.session 僅允許 DAY 或 NIGHT")
+        return sess
+
+    @field_validator("quantity_mode", mode="before")
+    @classmethod
+    def _v_qm(cls, v: Any) -> QuantityMode:
+        return v if isinstance(v, QuantityMode) else QuantityMode(v)
+
+    @model_validator(mode="after")
+    def _validate_spread_rule(self) -> SpreadRuleConfigItem:
+        sl_pct = _parse_positive_decimal_str(self.hard_sl_pct_of_credit, "hard_sl_pct_of_credit")
+        sl_twd = _parse_positive_decimal_str(self.hard_sl_twd, "hard_sl_twd")
+        tp_pct = _parse_positive_decimal_str(self.hard_tp_pct_of_credit, "hard_tp_pct_of_credit")
+        be_act = _parse_positive_decimal_str(self.breakeven_activate_pct, "breakeven_activate_pct")
+        be_off = _parse_non_negative_decimal_str(self.breakeven_offset_pts, "breakeven_offset_pts")
+        tr_act = _parse_positive_decimal_str(self.trailing_activate_pct, "trailing_activate_pct")
+        tr_pts = _parse_positive_decimal_str(self.trailing_drawback_pts, "trailing_drawback_pts")
+        tr_pct = _parse_positive_decimal_str(self.trailing_drawback_pct, "trailing_drawback_pct")
+
+        if sl_pct is None and sl_twd is None and tp_pct is None and tr_act is None and be_act is None:
+            raise ValueError("垂直價差規則至少須設定一項停損、停利、保本或移動停利條件")
+        if tp_pct is not None and tp_pct > Decimal("100"):
+            raise ValueError("hard_tp_pct_of_credit 不可大於 100%")
+        if be_act is not None and be_act >= Decimal("100"):
+            raise ValueError("breakeven_activate_pct 必須小於 100%")
+        if tr_act is not None:
+            if tr_pts is None and tr_pct is None:
+                raise ValueError("設定 trailing_activate_pct 時，必須指定 trailing_drawback_pts 或 trailing_drawback_pct")
+            if tr_pts is not None and tr_pct is not None:
+                raise ValueError("trailing_drawback_pts 與 trailing_drawback_pct 僅能二選一")
+            if be_act is not None and tr_act < be_act:
+                raise ValueError("trailing_activate_pct 不可小於 breakeven_activate_pct")
+        elif tr_pts is not None or tr_pct is not None:
+            raise ValueError("設定移動回吐參數時必須同時提供 trailing_activate_pct")
+        if be_off is not None and be_act is None:
+            raise ValueError("設定 breakeven_offset_pts 時必須同時提供 breakeven_activate_pct")
+
+        if self.quantity_mode == QuantityMode.ALL:
+            if self.quantity is not None:
+                raise ValueError("quantity_mode 為 ALL 時，quantity 必須為 null")
+        else:
+            if self.quantity is None or self.quantity <= 0:
+                raise ValueError("quantity_mode 為 FIXED 時，quantity 必須為正整數")
+        return self
+
+
 class GuardConfig(_StrictBase):
     """永豐期權帳務與自動平倉系統完整設定契約 v1。"""
 
@@ -315,6 +480,11 @@ class GuardConfig(_StrictBase):
     logging: LoggingSection
     storage: StorageSection
     api: ApiSection
+    # v2.0 垂直價差與 Telegram 擴充區塊（維持選用預設值，100% 向下相容 v1.0 設定檔）
+    combo_execution: ComboExecutionConfig = Field(default_factory=ComboExecutionConfig)
+    telegram: TelegramConfig = Field(default_factory=TelegramConfig)
+    spread_groups: list[SpreadGroupConfigItem] = Field(default_factory=list)
+    spread_rules: list[SpreadRuleConfigItem] = Field(default_factory=list)
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -387,6 +557,8 @@ class RulesImportPayload(_StrictBase):
     schema_version: Literal["1.0"]
     groups: list[ProtectionGroupConfig] = Field(default_factory=list)
     rules: list[RuleConfigItem] = Field(default_factory=list)
+    spread_groups: list[SpreadGroupConfigItem] = Field(default_factory=list)
+    spread_rules: list[SpreadRuleConfigItem] = Field(default_factory=list)
 
 
 def load_config_file(path: str | Path) -> GuardConfig:
@@ -416,20 +588,23 @@ def parse_rules_import_yaml(raw_yaml: str) -> RulesImportPayload:
 def export_safe_rules_yaml(
     rules: list[dict[str, Any]],
     groups: list[dict[str, Any]] | None = None,
+    spread_groups: list[dict[str, Any]] | None = None,
+    spread_rules: list[dict[str, Any]] | None = None,
 ) -> str:
     """
-    SD 第 4 節安全匯出：不含任何機敏或環境權限欄位，且強制令所有規則 `enabled: false`。
+    SD 第 4 節安全匯出：不含任何機敏或環境權限欄位，且強制令所有單腳與價差規則 `enabled: false`。
     """
-    safe_rules = []
-    for r in rules:
-        item = dict(r)
-        item["enabled"] = False
-        safe_rules.append(item)
-    payload = {
+    safe_rules = [{**dict(r), "enabled": False} for r in rules]
+    safe_spread_rules = [{**dict(r), "enabled": False} for r in (spread_rules or [])]
+    payload: dict[str, Any] = {
         "schema_version": "1.0",
         "groups": groups or [],
         "rules": safe_rules,
     }
+    if spread_groups:
+        payload["spread_groups"] = spread_groups
+    if safe_spread_rules:
+        payload["spread_rules"] = safe_spread_rules
     return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 

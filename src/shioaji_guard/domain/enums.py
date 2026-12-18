@@ -77,6 +77,7 @@ class RuleState(StrEnum):
     DRAFT = "DRAFT"
     VALIDATED = "VALIDATED"
     ARMED = "ARMED"
+    OBSERVE_ARMED = "OBSERVE_ARMED"  # v2.0 Phase 1：OBSERVE 模擬監控授權（零實單，僅告警與記錄）
     TRIGGERED = "TRIGGERED"
     CONSUMED = "CONSUMED"
     BLOCKED = "BLOCKED"
@@ -127,3 +128,35 @@ class DataStatus(StrEnum):
     STALE = "STALE"                 # 資料過期（超時保留前值並停用交易）
     ERROR = "ERROR"                 # 查詢錯誤（絕不可將錯誤當作空倉）
     UNAVAILABLE = "UNAVAILABLE"     # 環境不支援（例如 SIM 模式無 margin）
+
+
+class SpreadStrategyType(StrEnum):
+    """v2.0 鎖定之賣近買遠垂直價差策略類型。"""
+
+    BEAR_CALL_SPREAD = "BEAR_CALL_SPREAD"   # 賣較低履約價 Call + 買較高履約價 Call (K_S < K_L)
+    BULL_PUT_SPREAD = "BULL_PUT_SPREAD"     # 賣較高履約價 Put + 買較低履約價 Put (K_S > K_L)
+
+
+class SpreadStatus(StrEnum):
+    """垂直價差硬持久化配對狀態（SA FR15 / SD 3.1）。"""
+
+    ACTIVE = "ACTIVE"               # 雙腳健在且總分配口數 <= 券商確認口數
+    BROKEN_PAIR = "BROKEN_PAIR"     # 單腳消失或共用腳口數不足（鎖定待人工確認，絕不猜配）
+    CLOSED = "CLOSED"               # 雙腳皆已歸零結算或平倉歸檔
+
+
+class SpreadTriggerReason(StrEnum):
+    """垂直價差觸發原因（優先序：HARD_SL > BREAKEVEN_STOP > HARD_TP > TRAILING_TP）。"""
+
+    HARD_SL = "HARD_SL"
+    BREAKEVEN_STOP = "BREAKEVEN_STOP"
+    HARD_TP = "HARD_TP"
+    TRAILING_TP = "TRAILING_TP"
+
+
+class SpreadCostSource(StrEnum):
+    """垂直價差開倉成本來源標記。"""
+
+    LOT_DSEQ = "LOT_DSEQ"
+    BROKER_AVG = "BROKER_AVG"
+    OPERATOR_CONFIRMED = "OPERATOR_CONFIRMED"

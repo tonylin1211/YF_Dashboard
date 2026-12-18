@@ -352,6 +352,16 @@ class GuardRepository:
                 "WHERE state IN ('ARMED', 'TRIGGERED')",
                 (RuleState.DISABLED.value,),
             )
+            # 若存在 v2.0 spread_activation 表，還原後一併強制停用所有價差授權（但保留 spread_group 與 HWM！）
+            tbl = cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='spread_activation'"
+            ).fetchone()
+            if tbl is not None:
+                cur.execute(
+                    "UPDATE spread_activation SET state = ?, state_reason = 'DISABLED_ON_RESTORE' "
+                    "WHERE state IN ('ARMED', 'OBSERVE_ARMED', 'TRIGGERED')",
+                    (RuleState.DISABLED.value,),
+                )
             dst.commit()
         finally:
             dst.close()

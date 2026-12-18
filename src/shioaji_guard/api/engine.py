@@ -35,6 +35,7 @@ from shioaji_guard.adapters.protocol import BrokerAdapter
 from shioaji_guard.adapters.replay_adapter import ReplayBrokerAdapter
 from shioaji_guard.adapters.shioaji_adapter import ShioajiBrokerAdapter
 from shioaji_guard.audit.notifier import AlertService
+from shioaji_guard.audit.telegram import TelegramNotifier
 from shioaji_guard.bootstrap.config import GuardConfig, export_safe_rules_yaml
 from shioaji_guard.bootstrap.lock import SingleInstanceLock
 from shioaji_guard.bootstrap.logging_setup import GuardLogger, setup_guard_logging
@@ -71,6 +72,7 @@ from shioaji_guard.domain.models import (
 )
 from shioaji_guard.execution.manager import ExecutionGate
 from shioaji_guard.portfolio.calendar import ExchangeCalendar, build_taifex_exchange_calendar
+from shioaji_guard.portfolio.spread_manager import SpreadManager
 from shioaji_guard.portfolio.tracker import PortfolioTracker
 from shioaji_guard.valuation.rules import RuleConfirmationTracker, evaluate_rule
 
@@ -202,10 +204,14 @@ class GuardEngine:
 
         # 5. 領域管理器
         self.tracker = PortfolioTracker(account_alias=cfg.account_alias)
+        self.telegram = TelegramNotifier()
         self.alerts = AlertService(
             repo=self.repo,
             account_alias=cfg.account_alias,
             channels=cfg.alerts.notification_channels,
+            environment_name=cfg.environment.value,
+            telegram_config=cfg.telegram,
+            telegram_notifier=self.telegram,
             clock=self.clock,
             logger=self.logger,
         )
@@ -213,6 +219,15 @@ class GuardEngine:
             cfg=cfg,
             repo=self.repo,
             adapter=self.adapter,
+            tracker=self.tracker,
+            calendar=self.calendar,
+            alerts=self.alerts,
+            clock=self.clock,
+            logger=self.logger,
+        )
+        self.spreads = SpreadManager(
+            cfg=cfg,
+            repo=self.repo,
             tracker=self.tracker,
             calendar=self.calendar,
             alerts=self.alerts,
@@ -280,6 +295,7 @@ class GuardEngine:
             on_disconnect=self._on_adapter_disconnect,
         )
         acct = self.adapter.connect()
+        self.alerts.set_account_mask(acct.masked_account_id)
         self.logger.info(
             "engine",
             "ENGINE_CONNECTED",
@@ -494,6 +510,8 @@ class GuardEngine:
                 self.sync_positions(reason="PERIODIC_POLL")
             elif ev.kind == "POLL_MARGIN":
                 self.sync_margin()
+            elif ev.kind == "POLL_REALIZED":
+                self.sync_orders_and_realized()
             elif ev.kind == "RECONCILE":
                 self.reconcile_all(trace_id=str(ev.payload))
         except Exception as exc:
@@ -607,6 +625,18 @@ class GuardEngine:
                         }
                     )
 
+        # v2.0 Phase 1：垂直價差雙腳即時評估、HWM 持久化與 OBSERVE 模擬觸發
+        spread_events = self.spreads.on_quote_update(
+            contract_key=quote.contract_key,
+            quotes=self.gate._latest_quotes,
+            instruments=self.gate._instruments,
+            now_utc=now_utc,
+            now_mono_ms=now_mono_ms,
+            pos_stale=pos_stale,
+        )
+        for sev in spread_events:
+            self.ws_hub.broadcast("SPREAD_TRIGGERED", sev)
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._eval_latencies_ms.append(elapsed_ms)
         if len(self._eval_latencies_ms) > 2000:
@@ -693,6 +723,9 @@ class GuardEngine:
                     message=f"偵測到部位變動（{'; '.join(diff.external_changes)}），相關規則授權已自動失效",
                     deduplicate=False,
                 )
+                # 部位減少或歸零平倉時，自動排入已實現損益與委託重整
+                if self._threads:
+                    self.enqueue_event("POLL_REALIZED", None)
 
             if diff.newly_detected_keys:
                 self.alerts.raise_alert(
@@ -701,6 +734,13 @@ class GuardEngine:
                     message=f"偵測到 {len(diff.newly_detected_keys)} 筆新開倉部位（預設未分類／未保護，需先分類）",
                     deduplicate=True,
                 )
+
+            # v2.0 Phase 1：多組垂直價差硬持久化重綁與斷腳／口數衝突核對 (T33)
+            self.spreads.reconcile_spread_bindings(
+                self.tracker.positions,
+                self.tracker.status,
+                is_startup=(reason == "STARTUP_SYNC"),
+            )
 
             self._refresh_subscriptions()
             self.ws_hub.broadcast(
@@ -865,6 +905,7 @@ class GuardEngine:
     def _poll_loop(self) -> None:
         last_pos = 0.0
         last_mgn = 0.0
+        last_realized = 0.0
         last_alert_retry = 0.0
         pos_interval = self.cfg.poll.position_poll_ms / 1000.0
         mgn_interval = self.cfg.poll.margin_poll_ms / 1000.0
@@ -877,6 +918,9 @@ class GuardEngine:
             if now - last_mgn >= mgn_interval:
                 last_mgn = now
                 self.enqueue_event("POLL_MARGIN", None)
+            if now - last_realized >= 60.0:
+                last_realized = now
+                self.enqueue_event("POLL_REALIZED", None)
             if now - last_alert_retry >= 10.0:
                 last_alert_retry = now
                 try:
@@ -955,7 +999,14 @@ class GuardEngine:
             pts = (opp - p.avg_price) if p.side == Side.LONG else (p.avg_price - opp)
             sys_unrealized += pts * inst.multiplier * Decimal(p.qty)
 
-        realized_today = sum(((r.pnl_twd or Decimal("0")) for r in self._realized_cache), Decimal("0"))
+        realized_today = sum(
+            (
+                (r.pnl_twd - (r.fee or Decimal("0")) - (r.tax or Decimal("0")))
+                for r in self._realized_cache
+                if r.pnl_twd is not None
+            ),
+            Decimal("0"),
+        )
 
         with self.repo.session() as sess:
             armed_count = len(
@@ -1222,7 +1273,13 @@ class GuardEngine:
                     members.append({"contract_key": parts[1], "side": parts[2]})
             if members:
                 groups.append({"id": gid, "purpose": purpose, "members": members})
-        return export_safe_rules_yaml(rules=rules, groups=groups)
+        sg_list, sr_list = self.spreads.export_spreads_for_yaml()
+        return export_safe_rules_yaml(
+            rules=rules,
+            groups=groups,
+            spread_groups=sg_list,
+            spread_rules=sr_list,
+        )
 
     def get_orders_payload(self) -> dict[str, Any]:
         with self.repo.session() as sess:
@@ -1330,6 +1387,7 @@ class GuardEngine:
             rows = sess.scalars(
                 select(AlertOutboxRow).order_by(AlertOutboxRow.created_at_us.desc()).limit(limit)
             ).all()
+        deliveries = self.alerts.get_channel_deliveries([r.alert_id for r in rows])
         return [
             {
                 "alert_id": r.alert_id,
@@ -1339,6 +1397,7 @@ class GuardEngine:
                 "trace_id": r.trace_id,
                 "message": r.message,
                 "delivery_state": r.delivery_state,
+                "channels": deliveries.get(r.alert_id, []),
                 "acknowledged": r.acknowledged_at_us is not None,
                 "acknowledged_by": r.acknowledged_by,
                 "ack_note": r.ack_note,
@@ -1347,14 +1406,31 @@ class GuardEngine:
             for r in rows
         ]
 
+    def get_spreads_payload(self) -> dict[str, Any]:
+        details: list[dict[str, Any]] = []
+        if hasattr(self.adapter, "fetch_position_details"):
+            try:
+                details = self.adapter.fetch_position_details()  # type: ignore[attr-defined]
+            except Exception:
+                details = []
+        return self.spreads.get_spreads_payload(
+            positions=self.tracker.positions,
+            instruments=self.gate._instruments,
+            position_details=details,
+        )
+
     def get_realized_payload(self, *, date_from: str | None = None, date_to: str | None = None) -> dict[str, Any]:
         items = []
-        for r in self._realized_cache:
+        sorted_cache = sorted(self._realized_cache, key=lambda x: x.trading_day, reverse=True)
+        for r in sorted_cache:
             d_str = r.trading_day.isoformat()
             if date_from and d_str < date_from:
                 continue
             if date_to and d_str > date_to:
                 continue
+            net_val: Decimal | None = None
+            if r.pnl_twd is not None:
+                net_val = r.pnl_twd - (r.fee or Decimal("0")) - (r.tax or Decimal("0"))
             items.append(
                 {
                     "trading_day": d_str,
@@ -1366,7 +1442,7 @@ class GuardEngine:
                     "gross_pnl": str(r.pnl_twd) if r.pnl_twd is not None else None,
                     "fee": str(r.fee) if r.fee is not None else None,
                     "tax": str(r.tax) if r.tax is not None else None,
-                    "net_pnl": str(r.pnl_twd) if r.pnl_twd is not None else None,
+                    "net_pnl": str(net_val) if net_val is not None else None,
                     "currency": "TWD",
                 }
             )

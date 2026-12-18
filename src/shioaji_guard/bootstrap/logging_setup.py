@@ -42,17 +42,20 @@ _SENSITIVE_KV_RE = re.compile(
 )
 _TW_ID_RE = re.compile(r"\b[A-Z][12]\d{8}\b")
 _CERT_PATH_RE = re.compile(r"(?:/[\w.\-]+)+\.(?:pfx|p12|pem|key)", re.IGNORECASE)
+_TG_BOT_URL_RE = re.compile(r"(bot)\d+:[A-Za-z0-9_-]{20,}")
 
 _ENV_SECRET_KEYS = (
     "SHIOAJI_API_KEY",
     "SHIOAJI_SECRET_KEY",
     "SHIOAJI_CA_PASSWD",
+    "SHIOAJI_CA_PASSWORD",
     "SHIOAJI_CA_PATH",
     "SHIOAJI_PERSON_ID",
     "GUARD_SESSION_SECRET",
     "GUARD_OPERATOR_PASSWORD",
     "GUARD_VIEWER_PASSWORD",
     "SMTP_PASSWORD",
+    "TELEGRAM_BOT_TOKEN",
 )
 
 
@@ -70,6 +73,7 @@ def redact_text(text: str, extra_secrets: list[str] | None = None) -> str:
     if not text:
         return text
     out = _SENSITIVE_KV_RE.sub(r"\1***REDACTED***", text)
+    out = _TG_BOT_URL_RE.sub(r"\1***REDACTED***", out)
     out = _TW_ID_RE.sub("***ID_REDACTED***", out)
     out = _CERT_PATH_RE.sub("***CERT_PATH_REDACTED***", out)
     for secret in _active_env_secrets() + (extra_secrets or []):

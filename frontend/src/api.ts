@@ -7,6 +7,8 @@ import type {
   RuleItem,
   RulePreview,
   SessionUser,
+  SpreadPreview,
+  SpreadsPayload,
 } from './types';
 
 let csrfToken = '';
@@ -167,5 +169,47 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ note }),
     });
+  },
+  getSpreads(): Promise<SpreadsPayload> {
+    return request('/api/v1/spreads');
+  },
+  bindSpread(payload: Record<string, unknown>) {
+    return request('/api/v1/spreads', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  unbindSpread(spreadId: string) {
+    return request(`/api/v1/spreads/${encodeURIComponent(spreadId)}`, {
+      method: 'DELETE',
+    });
+  },
+  createSpreadRule(spreadId: string, spec: Record<string, unknown>) {
+    return request(`/api/v1/spreads/${encodeURIComponent(spreadId)}/rules`, {
+      method: 'POST',
+      body: JSON.stringify(spec),
+    });
+  },
+  previewSpreadRule(spreadId: string, ruleId: string, version: number): Promise<SpreadPreview> {
+    return request(`/api/v1/spreads/${encodeURIComponent(spreadId)}/rules/${encodeURIComponent(ruleId)}/preview`, {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    });
+  },
+  armSpreadRule(spreadId: string, ruleId: string, version: number, preview_token: string) {
+    return request(`/api/v1/spreads/${encodeURIComponent(spreadId)}/rules/${encodeURIComponent(ruleId)}/arm`, {
+      method: 'POST',
+      idempotencyKey: `sparm-${ruleId}-${Date.now()}`,
+      body: JSON.stringify({ version, preview_token }),
+    });
+  },
+  disableSpreadRule(spreadId: string, ruleId: string, reason = 'OPERATOR_DISABLED') {
+    return request(`/api/v1/spreads/${encodeURIComponent(spreadId)}/rules/${encodeURIComponent(ruleId)}/disable`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
+  testTelegram(): Promise<{ ok: boolean; trace_id: string; message: string }> {
+    return request('/api/v1/notifications/telegram/test', { method: 'POST' });
   },
 };

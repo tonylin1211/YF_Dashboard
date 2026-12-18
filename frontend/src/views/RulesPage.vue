@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import type { PositionsPayload, RuleItem, RulePreview, SessionUser } from '../types';
+import type { PositionsPayload, RuleItem, RulePreview, SessionUser, SpreadPreview, SpreadsPayload } from '../types';
 import { api } from '../api';
 
 const props = defineProps<{
   rules: RuleItem[];
   positions: PositionsPayload;
+  spreads: SpreadsPayload;
   user: SessionUser;
   wsOffline: boolean;
 }>();
@@ -36,6 +37,91 @@ const yamlText = ref('');
 const showImport = ref(false);
 const previewData = ref<RulePreview | null>(null);
 const previewBusy = ref(false);
+
+// v2.0 垂直價差規則表單與預覽
+const spForm = ref({
+  id: 'spread_rule_1',
+  spread_id: '',
+  session: 'DAY' as 'DAY' | 'NIGHT',
+  quantity_mode: 'ALL' as 'ALL' | 'FIXED',
+  quantity: null as number | null,
+  hard_sl_pct_of_credit: '100',
+  hard_tp_pct_of_credit: '85',
+  breakeven_activate_pct: '35',
+  breakeven_offset_pts: '2',
+  trailing_activate_pct: '50',
+  trailing_drawback_pts: '10',
+  confirm_events: 2,
+  confirm_window_ms: 5000,
+});
+const spreadPreview = ref<SpreadPreview | null>(null);
+
+async function saveSpreadRuleDraft() {
+  if (!spForm.value.spread_id) {
+    emit('notify', '請先選擇一個有效的垂直價差組', true);
+    return;
+  }
+  const payload = {
+    id: spForm.value.id,
+    spread_id: spForm.value.spread_id,
+    session: spForm.value.session,
+    quantity_mode: spForm.value.quantity_mode,
+    quantity: spForm.value.quantity_mode === 'ALL' ? null : Number(spForm.value.quantity || 1),
+    hard_sl_pct_of_credit: spForm.value.hard_sl_pct_of_credit.trim() || null,
+    hard_sl_twd: null,
+    hard_tp_pct_of_credit: spForm.value.hard_tp_pct_of_credit.trim() || null,
+    breakeven_activate_pct: spForm.value.breakeven_activate_pct.trim() || null,
+    breakeven_offset_pts: spForm.value.breakeven_offset_pts.trim() || null,
+    trailing_activate_pct: spForm.value.trailing_activate_pct.trim() || null,
+    trailing_drawback_pts: spForm.value.trailing_drawback_pts.trim() || null,
+    trailing_drawback_pct: null,
+    confirm_events: spForm.value.confirm_events,
+    confirm_window_ms: spForm.value.confirm_window_ms,
+    enabled: false,
+  };
+  try {
+    await api.createSpreadRule(spForm.value.spread_id, payload);
+    emit('notify', `已儲存垂直價差規則草稿 ${payload.id}`);
+    emit('refresh');
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  }
+}
+
+async function openSpreadPreview(spreadId: string, ruleId: string, version: number) {
+  try {
+    spreadPreview.value = await api.previewSpreadRule(spreadId, ruleId, version);
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  }
+}
+
+async function confirmArmSpread() {
+  if (!spreadPreview.value || !spreadPreview.value.preview_token) return;
+  try {
+    await api.armSpreadRule(
+      spreadPreview.value.spread_id,
+      spreadPreview.value.rule_id,
+      spreadPreview.value.rule_version,
+      spreadPreview.value.preview_token,
+    );
+    emit('notify', `已啟用垂直價差模擬監控規則 ${spreadPreview.value.rule_id}（Phase 1 OBSERVE_ARMED 零實單）`);
+    spreadPreview.value = null;
+    emit('refresh');
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  }
+}
+
+async function disableSpreadRule(spreadId: string, ruleId: string) {
+  try {
+    await api.disableSpreadRule(spreadId, ruleId);
+    emit('notify', `已停用垂直價差規則 ${ruleId}`);
+    emit('refresh');
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  }
+}
 
 async function saveDraft() {
   const payload = {
@@ -263,6 +349,80 @@ async function disableRule(ruleId: string) {
           <button type="submit" class="btn btn-primary" :disabled="wsOffline">儲存規則新版本草稿</button>
         </div>
       </form>
+    </div>
+
+    <!-- v2.0 垂直價差移動停利／保本／硬停損規則區 -->
+    <div class="card" style="border-color:#3b82f6">
+      <div class="card-title" style="color:#93c5fd">v2.0 垂直價差移動停利／保本／硬停損規則（Phase 1 OBSERVE 模擬監控 + Telegram 推播）</div>
+      <div v-for="sp in spreads.items.filter((x) => x.status === 'ACTIVE')" :key="sp.spread_id" style="margin-bottom:10px;padding:10px;background:var(--surface-2);border-radius:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <strong>{{ sp.label }} ({{ sp.short_contract_key }} / {{ sp.long_contract_key }} × {{ sp.allocated_qty }})</strong>
+          <span v-if="sp.latest_activation" class="badge badge-ok">{{ sp.latest_activation.state }}: {{ sp.latest_activation.rule_id }}</span>
+        </div>
+        <div v-if="sp.rules.length === 0" style="font-size:12px;color:var(--muted)">尚未替此組建立規則草稿</div>
+        <div v-for="sr in sp.rules" :key="sr.rule_id" style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;font-size:12px;border-top:1px solid var(--border)">
+          <span class="mono">
+            <strong>{{ sr.rule_id }}</strong> v{{ sr.version }} ｜SL={{ sr.spec.hard_sl_pct_of_credit ?? '—' }}% ｜TP={{ sr.spec.hard_tp_pct_of_credit ?? '—' }}% ｜保本={{ sr.spec.breakeven_activate_pct ?? '—' }}% ｜移動={{ sr.spec.trailing_activate_pct ?? '—' }}%/回吐{{ sr.spec.trailing_drawback_pts ?? '—' }}點
+          </span>
+          <div v-if="user.role === 'OPERATOR'" style="display:flex;gap:6px">
+            <button class="btn btn-sm btn-primary" :disabled="wsOffline" @click="openSpreadPreview(sp.spread_id, sr.rule_id, sr.version)">預覽並啟用</button>
+            <button class="btn btn-sm btn-danger" @click="disableSpreadRule(sp.spread_id, sr.rule_id)">停用</button>
+          </div>
+        </div>
+      </div>
+
+      <form v-if="user.role === 'OPERATOR'" @submit.prevent="saveSpreadRuleDraft" class="form-grid" style="margin-top:10px">
+        <input v-model="spForm.id" class="input mono" placeholder="規則 ID" required />
+        <select v-model="spForm.spread_id" class="input">
+          <option value="">選擇有效垂直價差組</option>
+          <option v-for="sp in spreads.items.filter((x) => x.status === 'ACTIVE')" :key="sp.spread_id" :value="sp.spread_id">
+            {{ sp.label }} ({{ sp.spread_id }})
+          </option>
+        </select>
+        <select v-model="spForm.session" class="input">
+          <option value="DAY">DAY 日盤</option>
+          <option value="NIGHT">NIGHT 夜盤</option>
+        </select>
+        <input v-model="spForm.hard_sl_pct_of_credit" class="input mono" placeholder="硬停損 % (如 100)" />
+        <input v-model="spForm.hard_tp_pct_of_credit" class="input mono" placeholder="直接停利 % (如 85)" />
+        <input v-model="spForm.breakeven_activate_pct" class="input mono" placeholder="保本啟動 % (如 35)" />
+        <input v-model="spForm.breakeven_offset_pts" class="input mono" placeholder="保本緩衝點 (如 2)" />
+        <input v-model="spForm.trailing_activate_pct" class="input mono" placeholder="移動停利啟動 % (如 50)" />
+        <input v-model="spForm.trailing_drawback_pts" class="input mono" placeholder="高水位回吐點數 (如 10)" />
+        <button type="submit" class="btn btn-primary" :disabled="wsOffline">儲存垂直價差規則草稿</button>
+      </form>
+    </div>
+
+    <!-- v2.0 垂直價差預覽確認視窗 -->
+    <div v-if="spreadPreview" class="modal-backdrop" @click.self="spreadPreview = null">
+      <div class="modal-box">
+        <h3 style="margin-top:0">垂直價差規則預覽：{{ spreadPreview.rule_id }} v{{ spreadPreview.rule_version }}</h3>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px" class="mono">
+          <div>策略: {{ spreadPreview.strategy_type }}</div>
+          <div>口數: {{ spreadPreview.order_qty }} 口</div>
+          <div>開倉淨收: {{ spreadPreview.entry_net_credit }} 點</div>
+          <div>目前平倉淨價: {{ spreadPreview.eval_net_cost ?? '—' }}</div>
+          <div>最大獲利: +{{ spreadPreview.max_profit_twd }} TWD</div>
+          <div>最大風險: -{{ spreadPreview.max_risk_twd }} TWD</div>
+          <div>硬停損淨價線: {{ spreadPreview.hard_sl_net_cost ?? '—' }}</div>
+          <div>封頂停利淨價線: {{ spreadPreview.hard_tp_net_cost ?? '—' }}</div>
+          <div>預估複式限價: {{ spreadPreview.estimated_combo_limit_price ?? '—' }}</div>
+          <div>總滑價硬頂: {{ spreadPreview.max_total_limit_price ?? '—' }} (重試 {{ spreadPreview.max_retry_attempts }} 次)</div>
+        </div>
+        <div v-if="spreadPreview.warnings.length > 0" class="banner banner-warn" style="margin-top:10px">
+          <div v-for="(w, i) in spreadPreview.warnings" :key="i">⚠ {{ w }}</div>
+        </div>
+        <div v-if="spreadPreview.blocking_reasons.length > 0" class="banner banner-danger" style="margin-top:10px">
+          <div v-for="(b, i) in spreadPreview.blocking_reasons" :key="i">✕ {{ b }}</div>
+        </div>
+        <div class="disclaimer-box">{{ spreadPreview.mode_note }}</div>
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px">
+          <button class="btn" @click="spreadPreview = null">關閉</button>
+          <button class="btn btn-ok" :disabled="!spreadPreview.can_arm || !spreadPreview.preview_token || wsOffline" @click="confirmArmSpread">
+            確認啟用 (30 秒一次性憑證)
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- 預覽試算與一次性 30 秒 Token 確認視窗 -->

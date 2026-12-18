@@ -604,6 +604,29 @@ class ShioajiBrokerAdapter:
             )
         return out
 
+    def fetch_position_details(self) -> list[dict[str, Any]]:
+        """唯讀查詢部位逐筆開倉明細（含 date / dseq / price / quantity），協助多組價差配對辨認。"""
+        if not self._connected or self._api is None or self._fut_account is None:
+            return []
+        try:
+            self._acct_budget.acquire()
+            raw_list = self._api.list_position_detail(account=self._fut_account) or []
+            details: list[dict[str, Any]] = []
+            for d in raw_list:
+                details.append(
+                    {
+                        "code": str(getattr(d, "code", "")).strip(),
+                        "date": str(getattr(d, "date", "") or ""),
+                        "dseq": str(getattr(d, "dseq", "") or ""),
+                        "direction": str(getattr(getattr(d, "direction", None), "value", getattr(d, "direction", ""))),
+                        "price": str(getattr(d, "price", "") or ""),
+                        "quantity": int(getattr(d, "quantity", 0) or 0),
+                    }
+                )
+            return details
+        except Exception:
+            return []
+
     def fetch_realized_pnl(self, start_date: date, end_date: date) -> list[RealizedPnlItem]:
         if (end_date - start_date).days > 31:
             raise ValueError("已實現損益查詢單次區間不得超過 31 日")
@@ -620,13 +643,16 @@ class ShioajiBrokerAdapter:
         for idx, r in enumerate(raw_list):
             code = str(getattr(r, "code", "")).strip()
             d = _parse_date(getattr(r, "date", None)) or start_date
+            dir_raw = getattr(getattr(r, "direction", None), "value", getattr(r, "direction", ""))
+            dir_s = str(dir_raw or "").upper()
+            side = Side.SHORT if dir_s in ("SELL", "SHORT", "S") else Side.LONG
             out.append(
                 RealizedPnlItem(
                     record_id=str(getattr(r, "id", f"pl-{idx}")),
                     trading_day=d,
                     contract_key=self._code_to_key.get(code, code),
                     broker_code=code,
-                    side=Side.LONG,
+                    side=side,
                     qty=int(getattr(r, "quantity", 0) or 0),
                     entry_price=_dec(getattr(r, "entry_price", None)),
                     exit_price=_dec(getattr(r, "cover_price", None)),

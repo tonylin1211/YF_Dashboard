@@ -209,7 +209,7 @@ function numClass(v: string | null | undefined) {
     <!-- 已實現損益歷史表 -->
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <div class="card-title" style="margin:0">近 30 日已實現淨損益紀錄 ({{ realizedItems.length }})</div>
+        <div class="card-title" style="margin:0">歷史已平倉／已結算紀錄（近 30 日已實現損益，非目前持倉｜共 {{ realizedItems.length }} 筆）</div>
         <a href="/api/v1/realized?format=csv" class="btn btn-sm" style="text-decoration:none">匯出安全 CSV</a>
       </div>
       <div class="table-wrap">

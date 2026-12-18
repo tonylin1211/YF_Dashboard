@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -31,7 +32,7 @@ from shioaji_guard.bootstrap.config import ConfigValidationError, RuleConfigItem
 from shioaji_guard.db.models import GroupMemberRow, ProtectionGroupRow
 from shioaji_guard.db.repository import IdempotencyConflictError
 from shioaji_guard.domain.clock import to_utc_us
-from shioaji_guard.domain.enums import Classification, SessionKind, Side, UserRole
+from shioaji_guard.domain.enums import Classification, SessionKind, Side, SpreadCostSource, UserRole
 from shioaji_guard.domain.models import make_position_key
 
 
@@ -107,6 +108,30 @@ class CreateGroupRequest(BaseModel):
 
 class AckAlertRequest(BaseModel):
     note: str = Field(default="", max_length=500)
+
+
+class BindSpreadRequest(BaseModel):
+    spread_id: str | None = None
+    label: str = Field(min_length=1, max_length=128)
+    short_contract_key: str = Field(min_length=1)
+    long_contract_key: str = Field(min_length=1)
+    allocated_qty: int = Field(ge=1)
+    entry_short_price: str | None = None
+    entry_long_price: str | None = None
+    cost_source: str = Field(default="OPERATOR_CONFIRMED")
+    binding_source: str = Field(default="OPERATOR_MANUAL")
+    short_dseqs: list[str] = Field(default_factory=list)
+    long_dseqs: list[str] = Field(default_factory=list)
+
+
+class SpreadPreviewRequest(BaseModel):
+    version: int = Field(ge=1)
+
+
+class SpreadArmRequest(BaseModel):
+    version: int = Field(ge=1)
+    preview_token: str = Field(min_length=8)
+    expires_at: str | None = None
 
 
 # ==================================================================
@@ -372,7 +397,39 @@ def create_app(
             row = engine.gate.save_rule_version(d, actor=sess.username)
             saved_rules.append({"rule_id": row.rule_id, "version": row.version})
 
-        return {"imported_groups": len(parsed.groups), "imported_rules": saved_rules}
+        saved_spreads = []
+        for sg in parsed.spread_groups:
+            try:
+                engine.spreads.bind_spread(
+                    spread_id=sg.spread_id,
+                    label=sg.label,
+                    short_contract_key=sg.short_contract_key,
+                    long_contract_key=sg.long_contract_key,
+                    allocated_qty=sg.allocated_qty,
+                    entry_short_price=Decimal(sg.entry_short_price),
+                    entry_long_price=Decimal(sg.entry_long_price),
+                    instruments=engine.gate._instruments,
+                    actor=sess.username,
+                    cost_source=sg.cost_source,
+                    binding_source="IMPORTED_YAML",
+                )
+                saved_spreads.append(sg.spread_id)
+            except ValueError as exc:
+                raise ApiError(422, "SPREAD_IMPORT_FAILED", str(exc)) from exc
+
+        saved_spread_rules = []
+        for sr in parsed.spread_rules:
+            sd = sr.model_dump(mode="json")
+            sd["enabled"] = False
+            srow = engine.spreads.save_spread_rule_version(sd, actor=sess.username)
+            saved_spread_rules.append({"rule_id": srow.rule_id, "version": srow.version})
+
+        return {
+            "imported_groups": len(parsed.groups),
+            "imported_rules": saved_rules,
+            "imported_spread_groups": saved_spreads,
+            "imported_spread_rules": saved_spread_rules,
+        }
 
     @app.post("/api/v1/rules")
     def create_rule(
@@ -595,6 +652,182 @@ def create_app(
         else:
             engine.reconcile_all(trace_id=tid)
         return JSONResponse(status_code=202, content={"accepted": True, "trace_id": tid})
+
+    # ==================================================================
+    # 4.5 v2.0 Phase 1：多組垂直價差硬持久化、規則預覽啟用與 Telegram 測試
+    # ==================================================================
+    @app.get("/api/v1/spreads")
+    def list_spreads(_sess: AuthSession = Depends(_require_session)) -> dict[str, Any]:
+        return engine.get_spreads_payload()
+
+    @app.post("/api/v1/spreads")
+    def bind_spread(
+        body: BindSpreadRequest,
+        sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        try:
+            cs = Decimal(body.entry_short_price) if body.entry_short_price else None
+            cl = Decimal(body.entry_long_price) if body.entry_long_price else None
+            row = engine.spreads.bind_spread(
+                spread_id=body.spread_id,
+                label=body.label,
+                short_contract_key=body.short_contract_key,
+                long_contract_key=body.long_contract_key,
+                allocated_qty=body.allocated_qty,
+                entry_short_price=cs,
+                entry_long_price=cl,
+                instruments=engine.gate._instruments,
+                actor=sess.username,
+                cost_source=SpreadCostSource(body.cost_source),
+                binding_source=body.binding_source,
+                short_dseqs=body.short_dseqs,
+                long_dseqs=body.long_dseqs,
+            )
+        except Exception as exc:
+            raise ApiError(422, "SPREAD_BIND_INVALID", str(exc)) from exc
+        return {
+            "spread_id": row.spread_id,
+            "strategy_type": row.strategy_type,
+            "entry_net_credit": row.entry_net_credit,
+            "allocated_qty": row.allocated_qty,
+            "status": row.status,
+        }
+
+    @app.delete("/api/v1/spreads/{spread_id}")
+    def unbind_spread(
+        spread_id: str,
+        sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        try:
+            ok = engine.spreads.unbind_spread(spread_id, actor=sess.username)
+        except ValueError as exc:
+            raise ApiError(409, "SPREAD_UNBIND_BLOCKED", str(exc)) from exc
+        if not ok:
+            raise ApiError(404, "SPREAD_NOT_FOUND", f"找不到垂直價差群組 {spread_id}")
+        return {"spread_id": spread_id, "unbound": True}
+
+    @app.post("/api/v1/spreads/{spread_id}/rules")
+    def create_spread_rule(
+        spread_id: str,
+        raw_rule: dict[str, Any],
+        sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        payload = {**raw_rule, "spread_id": spread_id, "enabled": False}
+        try:
+            row = engine.spreads.save_spread_rule_version(payload, actor=sess.username)
+        except Exception as exc:
+            raise ApiError(422, "SPREAD_RULE_INVALID", str(exc)) from exc
+        return {"rule_id": row.rule_id, "version": row.version, "spread_id": row.spread_id, "rule_hash": row.rule_hash}
+
+    @app.put("/api/v1/spreads/{spread_id}/rules/{rule_id}")
+    def update_spread_rule(
+        spread_id: str,
+        rule_id: str,
+        raw_rule: dict[str, Any],
+        if_match: str | None = Header(default=None, alias="If-Match"),
+        sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        expected_ver: int | None = None
+        if if_match is not None:
+            try:
+                expected_ver = int(if_match.strip().strip('"').lstrip("vV"))
+            except ValueError as exc:
+                raise ApiError(422, "INVALID_IF_MATCH", f"無效的 If-Match 版本：{if_match}") from exc
+        payload = {**raw_rule, "id": rule_id, "spread_id": spread_id, "enabled": False}
+        try:
+            row = engine.spreads.save_spread_rule_version(payload, actor=sess.username, expected_version=expected_ver)
+        except ValueError as exc:
+            if "VERSION_CONFLICT" in str(exc):
+                raise ApiError(409, "VERSION_CONFLICT", str(exc)) from exc
+            raise ApiError(422, "SPREAD_RULE_INVALID", str(exc)) from exc
+        return {"rule_id": row.rule_id, "version": row.version, "spread_id": row.spread_id, "rule_hash": row.rule_hash}
+
+    @app.post("/api/v1/spreads/{spread_id}/rules/{rule_id}/preview")
+    def preview_spread_rule(
+        spread_id: str,
+        rule_id: str,
+        body: SpreadPreviewRequest,
+        _sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        try:
+            return engine.spreads.preview_spread_rule(
+                spread_id=spread_id,
+                rule_id=rule_id,
+                version=body.version,
+                quotes=engine.gate._latest_quotes,
+                instruments=engine.gate._instruments,
+            )
+        except KeyError as exc:
+            raise ApiError(404, "SPREAD_RULE_NOT_FOUND", str(exc)) from exc
+        except Exception as exc:
+            raise ApiError(422, "SPREAD_PREVIEW_ERROR", str(exc)) from exc
+
+    @app.post("/api/v1/spreads/{spread_id}/rules/{rule_id}/arm")
+    def arm_spread_rule(
+        spread_id: str,
+        rule_id: str,
+        body: SpreadArmRequest,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        sess: AuthSession = Depends(_require_operator),
+    ) -> Any:
+        req_payload = {"action": "arm_spread_rule", "spread_id": spread_id, "rule_id": rule_id, **body.model_dump()}
+        cached = _idempotency_check(idempotency_key, req_payload)
+        if cached is not None:
+            return cached
+
+        cal = engine.calendar.lookup(engine.clock.now_utc())
+        if body.expires_at:
+            try:
+                exp_dt = datetime.fromisoformat(body.expires_at)
+            except ValueError as exc:
+                raise ApiError(422, "INVALID_EXPIRES_AT", "expires_at 須為合法 ISO-8601 時間") from exc
+        else:
+            exp_dt = cal.session.end_utc if cal.session else (engine.clock.now_utc() + timedelta(hours=4))
+
+        try:
+            act = engine.spreads.arm_spread_rule(
+                spread_id=spread_id,
+                rule_id=rule_id,
+                version=body.version,
+                preview_token=body.preview_token,
+                actor=sess.username,
+                expires_at=exp_dt,
+            )
+        except PermissionError as exc:
+            raise ApiError(403, "SPREAD_ARM_FORBIDDEN", str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(409, "SPREAD_ARM_CONFLICT", str(exc)) from exc
+
+        res = {
+            "activation_id": act.activation_id,
+            "spread_id": act.spread_id,
+            "rule_id": act.rule_id,
+            "version": act.version,
+            "state": act.state,
+            "expires_at": datetime.fromtimestamp(act.expires_at_us / 1_000_000, tz=timezone.utc).isoformat(),
+        }
+        _idempotency_save(idempotency_key, req_payload, 200, res)
+        engine.ws_hub.broadcast("SPREAD_RULE_ARMED", res)
+        return res
+
+    @app.post("/api/v1/spreads/{spread_id}/rules/{rule_id}/disable")
+    def disable_spread_rule(
+        spread_id: str,
+        rule_id: str,
+        body: DisableRuleRequest,
+        sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        cnt = engine.spreads.disable_spread_rule(rule_id, actor=sess.username, reason=body.reason)
+        return {"spread_id": spread_id, "rule_id": rule_id, "disabled_count": cnt}
+
+    @app.post("/api/v1/notifications/telegram/test")
+    def test_telegram_notification(
+        sess: AuthSession = Depends(_require_operator),
+    ) -> dict[str, Any]:
+        res = engine.alerts.send_telegram_test(actor=sess.username)
+        if not res["ok"]:
+            raise ApiError(502, "TELEGRAM_SEND_FAILED", res["message"])
+        return res
 
     # ==================================================================
     # 5. P04 委託、稽核、告警與健康檢查

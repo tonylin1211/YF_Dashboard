@@ -333,3 +333,140 @@ class RuntimeStateRow(Base):
     session_orders_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     session_orders_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     audit_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+# ======================================================================
+# v2.0 Phase 1 擴充表：多組垂直價差硬持久化、HWM 狀態與多通道告警派送
+# ======================================================================
+class SpreadGroupRow(Base):
+    """賣近買遠垂直價差硬持久化表（斷線／重啟自動重綁，絕不遺失多組配對）。"""
+
+    __tablename__ = "spread_group"
+
+    spread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_alias: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    strategy_type: Mapped[str] = mapped_column(String(32), nullable=False)  # BEAR_CALL_SPREAD / BULL_PUT_SPREAD
+    short_position_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    long_position_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    short_contract_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    long_contract_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    expiry_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    strike_width: Mapped[str] = mapped_column(String(32), nullable=False)
+    allocated_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    entry_short_price: Mapped[str] = mapped_column(String(32), nullable=False)
+    entry_long_price: Mapped[str] = mapped_column(String(32), nullable=False)
+    entry_net_credit: Mapped[str] = mapped_column(String(32), nullable=False)
+    cost_source: Mapped[str] = mapped_column(String(32), nullable=False, default="OPERATOR_CONFIRMED")
+    short_dseq_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    long_dseq_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    binding_source: Mapped[str] = mapped_column(String(32), nullable=False, default="OPERATOR_MANUAL")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE", index=True)
+    status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    short_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    short_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    long_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    long_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+    archived_at_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class SpreadLegAllocationRow(Base):
+    """多組價差共用腳位口數分配表（強制不變量：sum(allocated_qty) <= broker_qty）。"""
+
+    __tablename__ = "spread_leg_allocation"
+    __table_args__ = (
+        UniqueConstraint("spread_id", "position_key", name="uq_spread_leg_alloc"),
+        Index("ix_spread_leg_alloc_pos_active", "account_alias", "position_key", "active"),
+    )
+
+    alloc_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    spread_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    account_alias: Mapped[str] = mapped_column(String(64), nullable=False)
+    position_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    leg_role: Mapped[str] = mapped_column(String(16), nullable=False)  # SHORT_LEG / LONG_LEG
+    allocated_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class SpreadRuleVersionRow(Base):
+    """不可變垂直價差規則版本表（支援 If-Match 樂觀鎖）。"""
+
+    __tablename__ = "spread_rule_version"
+
+    rule_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    spread_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    account_alias: Mapped[str] = mapped_column(String(64), nullable=False)
+    rule_json: Mapped[str] = mapped_column(Text, nullable=False)
+    rule_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SpreadActivationRow(Base):
+    """垂直價差規則授權表（每組同時至多一筆有效授權：ARMED / OBSERVE_ARMED / TRIGGERED）。"""
+
+    __tablename__ = "spread_activation"
+    __table_args__ = (
+        Index(
+            "uq_spread_activation_active",
+            "spread_id",
+            unique=True,
+            sqlite_where=text("state IN ('ARMED', 'OBSERVE_ARMED', 'TRIGGERED')"),
+        ),
+    )
+
+    activation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    rule_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    spread_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    account_alias: Mapped[str] = mapped_column(String(64), nullable=False)
+    short_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    short_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    long_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    long_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    basis_json: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+    state_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+
+
+class SpreadTrailingStateRow(Base):
+    """垂直價差高水位 (HWM) 與保本／移動停利啟動狀態硬持久化表。"""
+
+    __tablename__ = "spread_trailing_state"
+
+    activation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    spread_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    hwm_profit_pts: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lowest_close_cost: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    breakeven_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    breakeven_armed_at_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    trailing_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trailing_armed_at_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_valid_eval_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at_us: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class AlertChannelDeliveryRow(Base):
+    """多通道告警獨立派送與重試追蹤表 (LOCAL / TELEGRAM / SMTP 互不阻塞)。"""
+
+    __tablename__ = "alert_channel_delivery"
+    __table_args__ = (
+        UniqueConstraint("alert_id", "channel", name="uq_alert_channel_delivery"),
+        Index("ix_alert_channel_retry", "channel", "delivery_state", "next_retry_at_us"),
+    )
+
+    delivery_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    alert_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)  # LOCAL / TELEGRAM / SMTP
+    delivery_state: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at_us: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at_us: Mapped[int] = mapped_column(Integer, nullable=False)

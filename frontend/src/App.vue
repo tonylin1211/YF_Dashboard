@@ -9,6 +9,7 @@ import type {
   PositionsPayload,
   RuleItem,
   SessionUser,
+  SpreadsPayload,
 } from './types';
 import OverviewPage from './views/OverviewPage.vue';
 import PositionsPage from './views/PositionsPage.vue';
@@ -28,6 +29,11 @@ const orders = ref<OrdersPayload>({ intents: [], broker_orders: [] });
 const audit = ref<AuditRow[]>([]);
 const alerts = ref<AlertRow[]>([]);
 const realizedItems = ref<Array<Record<string, unknown>>>([]);
+const spreads = ref<SpreadsPayload>({
+  items: [],
+  candidates: { suggestions: [], ambiguous_buckets: [] },
+  allocated_by_position: {},
+});
 
 const toast = ref<{ text: string; isErr: boolean } | null>(null);
 const wsOffline = ref(false);
@@ -47,7 +53,7 @@ function showToast(text: string, isErr = false) {
 async function refreshAll() {
   if (!user.value) return;
   try {
-    const [ov, pos, rl, ord, aud, al, real] = await Promise.all([
+    const [ov, pos, rl, ord, aud, al, real, sp] = await Promise.all([
       api.getOverview(),
       api.getPositions(),
       api.getRules(),
@@ -55,6 +61,7 @@ async function refreshAll() {
       api.getAudit(),
       api.getAlerts(),
       api.getRealized(),
+      api.getSpreads(),
     ]);
     overview.value = ov;
     positions.value = pos;
@@ -63,6 +70,7 @@ async function refreshAll() {
     audit.value = aud.items;
     alerts.value = al.items;
     realizedItems.value = real.items;
+    spreads.value = sp;
   } catch (err) {
     const msg = (err as Error).message;
     if (msg.includes('401')) {
@@ -260,6 +268,7 @@ onUnmounted(() => {
       <PositionsPage
         v-else-if="activeTab === 'P02'"
         :positions="positions"
+        :spreads="spreads"
         :user="user"
         :ws-offline="wsOffline"
         @refresh="refreshAll"
@@ -269,6 +278,7 @@ onUnmounted(() => {
         v-else-if="activeTab === 'P03'"
         :rules="rules"
         :positions="positions"
+        :spreads="spreads"
         :user="user"
         :ws-offline="wsOffline"
         @refresh="refreshAll"

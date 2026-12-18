@@ -249,8 +249,123 @@ export interface AlertRow {
   trace_id: string;
   message: string;
   delivery_state: string;
+  channels?: Array<{
+    channel: string;
+    delivery_state: string;
+    attempts: number;
+    last_error: string | null;
+  }>;
   acknowledged: boolean;
   acknowledged_by: string | null;
   ack_note: string | null;
   created_at: string;
+}
+
+export interface SpreadRuleVersionItem {
+  rule_id: string;
+  version: number;
+  rule_hash: string;
+  spec: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface SpreadItem {
+  spread_id: string;
+  label: string;
+  strategy_type: 'BEAR_CALL_SPREAD' | 'BULL_PUT_SPREAD';
+  status: 'ACTIVE' | 'BROKEN_PAIR' | 'CLOSED';
+  status_reason: string | null;
+  short_contract_key: string;
+  long_contract_key: string;
+  expiry_date: string;
+  strike_width: string;
+  allocated_qty: number;
+  entry_short_price: string;
+  entry_long_price: string;
+  entry_net_credit: string;
+  cost_source: string;
+  max_profit_twd: string;
+  max_risk_twd: string;
+  live: {
+    valid_quote: boolean;
+    reject_reason: string | null;
+    eval_net_cost: string | null;
+    net_profit_pts: string | null;
+    profit_pct: string | null;
+    gross_twd: string | null;
+    dynamic_trigger_cost: string | null;
+    short_spread_ticks: number | null;
+    long_spread_ticks: number | null;
+    combo_spread_ticks: number | null;
+    leg_skew_ms: number | null;
+  };
+  trailing: {
+    hwm_profit_pts: string | null;
+    lowest_close_cost: string | null;
+    breakeven_armed: boolean;
+    trailing_armed: boolean;
+  };
+  latest_activation: {
+    activation_id: string;
+    rule_id: string;
+    version: number;
+    state: string;
+    state_reason: string | null;
+    expires_at: string;
+  } | null;
+  rules: SpreadRuleVersionItem[];
+}
+
+export interface SpreadsPayload {
+  items: SpreadItem[];
+  candidates: {
+    suggestions: Array<{
+      unambiguous: boolean;
+      expiry_date: string;
+      right: string;
+      strategy_type: string;
+      strike_width: string;
+      suggested_qty: number;
+      short_leg: Record<string, unknown>;
+      long_leg: Record<string, unknown>;
+      entry_net_credit: string;
+    }>;
+    ambiguous_buckets: Array<{
+      ambiguous: boolean;
+      expiry_date: string;
+      right: string;
+      reason: string;
+      short_legs: Array<Record<string, unknown>>;
+      long_legs: Array<Record<string, unknown>>;
+    }>;
+  };
+  allocated_by_position: Record<string, number>;
+}
+
+export interface SpreadPreview {
+  spread_id: string;
+  rule_id: string;
+  rule_version: number;
+  strategy_type: string;
+  short_contract_key: string;
+  long_contract_key: string;
+  entry_net_credit: string;
+  max_profit_twd: string;
+  max_risk_twd: string;
+  eval_net_cost: string | null;
+  current_gross_twd: string | null;
+  hard_sl_net_cost: string | null;
+  hard_tp_net_cost: string | null;
+  order_qty: number;
+  estimated_combo_limit_price: string | null;
+  max_total_limit_price: string | null;
+  max_retry_attempts: number;
+  retry_interval_ms: number;
+  already_triggered: boolean;
+  can_arm: boolean;
+  blocking_reasons: string[];
+  warnings: string[];
+  preview_token: string | null;
+  token_expires_at: string | null;
+  mode_note: string;
 }

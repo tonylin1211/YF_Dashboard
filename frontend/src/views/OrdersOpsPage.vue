@@ -47,6 +47,15 @@ async function ackAlert(alertId: string) {
     emit('notify', (err as Error).message, true);
   }
 }
+
+async function testTelegram() {
+  try {
+    const res = await api.testTelegram();
+    emit('notify', `${res.message} (trace_id=${res.trace_id})`);
+  } catch (err) {
+    emit('notify', (err as Error).message, true);
+  }
+}
 </script>
 
 <template>
@@ -58,6 +67,7 @@ async function ackAlert(alertId: string) {
         <button class="btn btn-warn" @click="doHalt(false)">暫停所有新單 (保留在途)</button>
         <button class="btn btn-danger" @click="doHalt(true)">緊急停止並撤銷本系統自有掛單</button>
         <button class="btn btn-primary" @click="doReconcile">立即執行全量唯讀對帳</button>
+        <button class="btn btn-ok" @click="testTelegram">發送 Telegram 測試訊息</button>
       </div>
       <div v-if="lastHaltResult" style="margin-top:10px;padding:8px;background:#0b1220;border-radius:6px" class="mono">
         最近停止回報：{{ JSON.stringify(lastHaltResult) }}
@@ -141,7 +151,14 @@ async function ackAlert(alertId: string) {
               <td class="mono">{{ al.code }}</td>
               <td class="mono">{{ al.contract_key ?? '—' }}</td>
               <td>{{ al.message }}</td>
-              <td>{{ al.delivery_state }}</td>
+              <td>
+                <div>{{ al.delivery_state }}</div>
+                <div v-if="al.channels && al.channels.length" style="display:flex;gap:4px;margin-top:2px;flex-wrap:wrap">
+                  <span v-for="ch in al.channels" :key="ch.channel" class="badge badge-muted" style="font-size:10px">
+                    {{ ch.channel }}:{{ ch.delivery_state }}
+                  </span>
+                </div>
+              </td>
               <td>
                 <template v-if="al.acknowledged">
                   <span style="color:var(--muted)">已讀 ({{ al.acknowledged_by }})</span>

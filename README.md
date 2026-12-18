@@ -205,9 +205,35 @@ uv run shioaji-guard cleanup --config config/replay.yaml
 
 ---
 
-## 九、自動化驗收測試（T01–T20）
+## 九、v2.0 Phase 1：多組垂直價差監控、移動停利與 Telegram 通知
 
-本專案包含覆蓋規格書全部 **T01–T20** 驗收案例與 SA 五大數值範例的自動化測試套件：
+本系統已依 [Shioaji_SA_v2.0.md](Shioaji_SA_v2.0.md) 與 [Shioaji_SD_v2.0.md](Shioaji_SD_v2.0.md) 完成 **Phase 1（`OBSERVE` 模式驗證）**：
+1. **多組賣近買遠垂直價差硬持久化**：
+   - 於 **P02 即時部位管理** 使用「一鍵無歧義候選綁定」或「手動綁定垂直價差精靈」（支援多組並存與共用履約價拆分配對，強制總分配口數 $\le$ 券商實際口數）。
+   - 配對關係、成本基準與高水位（HWM）即時寫入 SQLite WAL，斷線或重啟自動復原；若單腳消失或共用腳口數不足則自動轉 `BROKEN_PAIR` 並發 `CRITICAL` 告警。
+2. **移動停利／保本／硬停損（`OBSERVE_ARMED` 零實單模擬）**：
+   - 於 **P03 規則與預覽啟用** 建立垂直價差規則並經 30 秒一次性預覽啟用；系統依雙腳合法五檔計算合成平倉淨成本 $P_{\text{net}} = \text{ask}_S - \text{bid}_L$ 並持久化高水位（絕不使用 `last` 價），命中時寫入 `OBSERVE_ONLY` 稽核並推播 Telegram。
+3. **啟用 Telegram Bot 即時通知**：
+   - 在 `.env` 中填入：
+     ```dotenv
+     TELEGRAM_BOT_TOKEN=您的BotToken
+     TELEGRAM_CHAT_ID=您的ChatID
+     ```
+   - 在設定檔（如 `config/observe.local.yaml`）加入：
+     ```yaml
+     telegram:
+       enabled: true
+       min_severity: HIGH
+       notify_on_observe_trigger: true
+       fallback_to_smtp_on_fail: true
+     ```
+   - 重啟服務後，至 **P04 點擊「發送 Telegram 測試訊息」** 即可即時驗證手機推播。
+
+---
+
+## 十、自動化驗收測試（T01–T26、T33）
+
+本專案包含覆蓋 v1.0 **T01–T20** 與 v2.0 Phase 1 **T21–T26、T33** 的完整自動化測試套件：
 
 ```bash
 cd /home/tonymint223/Gemini/Monitor_Dashboard
